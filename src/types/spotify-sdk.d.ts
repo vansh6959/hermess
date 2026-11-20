@@ -27,6 +27,11 @@ interface SpotifySdkPlayerState {
 interface SpotifySdkPlayer {
   connect(): Promise<boolean>;
   disconnect(): void;
+  // Spotify's own unlock for the SDK's hidden media element. Called inside a
+  // user gesture it also provisions the Widevine CDM early, so the first play
+  // does not pay for the licence handshake. Absent on the Connect remote
+  // player and on older SDK builds, hence optional.
+  activateElement?(): Promise<void>;
   addListener(event: string, listener: (payload: unknown) => void): boolean;
   removeListener?(event: string, listener: (payload: unknown) => void): boolean;
   getCurrentState(): Promise<SpotifySdkPlayerState | null>;

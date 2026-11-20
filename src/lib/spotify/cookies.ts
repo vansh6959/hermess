@@ -233,5 +233,6 @@ export function buildSpotifySession(
     canModifyPlaylists:
       auth.scopes.includes("playlist-modify-private") ||
       auth.scopes.includes("playlist-modify-public"),
+    canModifyLibrary: auth.scopes.includes("user-library-modify"),
   };
 }

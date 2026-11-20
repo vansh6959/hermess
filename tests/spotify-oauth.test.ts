@@ -33,6 +33,9 @@ describe("Spotify OAuth helpers", () => {
     );
     expect(url.searchParams.get("scope")).toContain("streaming");
     expect(url.searchParams.get("scope")).toContain("user-modify-playback-state");
+    // Liked Songs editing and repeat control both need these.
+    expect(url.searchParams.get("scope")).toContain("user-library-modify");
+    expect(url.searchParams.get("scope")).toContain("user-read-playback-state");
   });
 
   it("only accepts safe return paths", () => {

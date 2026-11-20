@@ -16,7 +16,10 @@ import {
   spotifyFallbackPalette,
   toSpotifyArtwork,
 } from "@/lib/spotify/artwork";
-import { loadAlbumQueue } from "@/lib/spotify/playback-collections";
+import {
+  loadAlbumQueue,
+  prefetchAlbumQueue,
+} from "@/lib/spotify/playback-collections";
 import type {
   SpotifyAlbumResult,
   SpotifyArtistDetail,
@@ -597,6 +600,7 @@ export function ArtistDetailDialog({
                               key={album.id}
                               album={album}
                               onPlay={() => void playAlbum(album)}
+                              onPrefetch={() => prefetchAlbumQueue(album.id)}
                               className="w-full"
                             />
                           ))}
@@ -615,6 +619,7 @@ export function ArtistDetailDialog({
                               key={album.id}
                               album={album}
                               onPlay={() => void playAlbum(album)}
+                              onPrefetch={() => prefetchAlbumQueue(album.id)}
                               className="w-full"
                             />
                           ))}

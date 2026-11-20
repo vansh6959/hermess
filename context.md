@@ -229,6 +229,8 @@ All routes use the Node.js runtime and `no-store` unless noted.
 | `GET /api/spotify/listening` | Artists from the user's current Spotify queue for the Library Artists row | User OAuth |
 | `GET /api/spotify/artists?name=…` | Real Spotify artist images for up to five names; resolved URLs cached server-side, exact normalized-name match preferred. Transient lookup failures are omitted instead of cached as `null`; the client retries and persists successful URLs | User OAuth or Client Credentials |
 | `GET/PUT /api/spotify/stats` | Per-account listening stats; PUT replaces one browser slice and returns the merged account ledger | User OAuth cookies |
+| `GET /api/spotify/saved-tracks?ids=…` | Liked Songs membership for up to 50 track ids, keyed by id | User OAuth |
+| `PUT/DELETE /api/spotify/saved-tracks` | Add or remove up to 50 tracks from Liked Songs (ids in the body) | User OAuth + `user-library-modify` |
 | `GET /api/lyrics?title=…&artist=…&album=…&duration=…` | Synced-first LRCLIB lookup + lyrics.ovh fallback | Public |
 
 ---
@@ -251,6 +253,7 @@ playlist-read-collaborative
 playlist-modify-private
 playlist-modify-public
 user-library-read
+user-library-modify
 ```
 
 ### 6.2 Cookies
@@ -454,14 +457,15 @@ The full-player background is led by the blurred sleeve, with the palette field 
 session, sessionStatus, playerStatus, current, active, isPlaying,
 positionMs, durationMs, error, view, floatingPosition,
 queue, queueIndex, manualQueue, contextName,
-shuffle, shuffleAvailable, shuffleBusy, volume, muted
+shuffle, shuffleAvailable, shuffleBusy,
+repeat, repeatAvailable, repeatBusy, volume, muted
 ```
 
 Actions include:
 
 ```ts
 requestPlay, playFromQueue, queueTrack, togglePlay, next, previous,
-toggleShuffle, seek, openFullPlayer, minimizePlayer, dockPlayer,
+toggleShuffle, cycleRepeat, seek, openFullPlayer, minimizePlayer, dockPlayer,
 setFloatingPosition, setVolume, toggleMute, closePlayer, disconnect,
 refreshSession
 ```
@@ -477,9 +481,11 @@ refreshSession
    - `getOAuthToken` → `/api/spotify/token` (cached/refreshed server-side);
    - current volume/mute.
 5. Listens for `ready`, `not_ready`, `player_state_changed`, `authentication_error`, `account_error`, `initialization_error`, `playback_error`.
-6. A request made before the player is ready is stored in `pendingRef` and dispatched once ready.
-7. Player state polling runs every 1 s while active + playing (plus state events).
-8. Playback prompts are `LiquidDialog`s:
+6. A request made before the player is ready is stored in `pendingRef` and dispatched once ready. An 8 s watchdog (`PENDING_PLAY_TIMEOUT_MS`) rolls the optimistic UI back and reports a failure instead of leaving a silent player that still looks like it is playing.
+7. `not_ready` means the device is gone: Spotify drops idle web players and another client can take the session over. The SDK does not reconnect by itself, so the provider re-acquires a device with a `connect()` backoff (`DEVICE_RECOVERY_DELAYS`, 0/700/2000 ms), and a selection that finds a live player with no device triggers the same recovery. Without it, a selection after a drop waited in `pendingRef` for a `ready` that never arrived — silently, because the player bar had already appeared.
+8. `activateElement()` is called inside the selection and resume gestures, once per device and never for the Connect remote (which has no local element). It unlocks the SDK's own media element and provisions the Widevine CDM, so the first play does not also pay for the licence handshake. The call is optional in the SDK surface and failures are ignored; the play request runs regardless.
+9. Player state polling runs every 1 s while active + playing (plus state events).
+10. Playback prompts are `LiquidDialog`s:
    - connect,
    - Premium required,
    - not configured,
@@ -509,6 +515,8 @@ Current active callers pass explicit URI arrays and queue metadata:
 - Search track → one URI, local queue `[track]`.
 - Album search result → complete album tracks loaded from `/api/spotify/album`, then explicit queue.
 - Artist search result → top tracks loaded from `/api/spotify/artist`, then explicit queue.
+
+A collection play needs its track list before the request can be built, so `playback-collections.ts` caches it (5 min TTL, 40 entries, shared in-flight request, a fresh array per caller) and exposes `prefetchAlbumQueue`/`prefetchArtistQueue`. Album cards in search and in the artist dialog warm it on pointer-enter, pointer-down and focus; the command palette warms whichever row is active, so hover and arrow keys both count. Before this, every album play paid for a cold round trip inside the click.
 - Idle Home cover album dialog → complete album tracks, explicit queue.
 - Library playlist / Liked songs → explicit track queue.
 - Queue row click → current queue from that offset.
@@ -580,11 +588,13 @@ Rules:
 - **Native vs explicit.** A native `previousTrack()`/`nextTrack()` is used only when the device's own `previous_tracks` last entry (for back) or `next_tracks` head (for forward) equals the planned target. Otherwise Hermes sends `PUT /me/player/play` with `uris = [target, ...forward history, ...remaining device queue]` and `offset 0`. `buildHistoryFallbackUris` consumes one copy of the target from the device queue and keeps additional copies as intentional repeats.
 - **Async safety.** A navigation token invalidates older requests; one waiter is resolved by the matching target state, a mismatch, or a native 1.5 s timeout (3.5 s for an explicit fallback play, which must fetch a new DRM licence). A fallback that returns 204 is reconciled once more against `getCurrentState()` before being treated as failed, and a current track matching the target by recording identity confirms the skip even when Spotify reports a different release ID. Pre-navigation and unrelated states are ignored while a navigation is pending, so the wrong track never reaches the UI or history. Rapid presses are ignored while a navigation is running. A genuinely failed skip clears the pending pointer, reconciles the real device state, keeps history/UI on the last confirmed track, and shows a non-blocking toast rather than the playback-unavailable dialog.
 - **Selection settle.** If Next/Previous arrives while a manual play is still confirming, navigation waits up to 1.2 s for that confirmation instead of acting on stale history; if it never confirms, the press is ignored rather than guessing.
-- **Automatic completion** is Spotify-driven. Each resulting SDK transition is confirmed through `handleState` exactly once; seeking near the end cannot create duplicate entries. Spotify's Repeat Track/Context applies to the device's URI list, and Hermes has no repeat UI.
+- **Automatic completion** is Spotify-driven. Each resulting SDK transition is confirmed through `handleState` exactly once; seeking near the end cannot create duplicate entries. Spotify's Repeat Track/Context applies to the device's URI list; Hermes mirrors that mode in its repeat button (§8.9.1) but never drives the transition itself.
 
 Limitations: duplicate URI entries in one context are indistinguishable, so a consecutive replay of the same URI is intentionally treated as a duplicate event; external backward transitions are recognized only when they match the immediate previous confirmed entry; automatic queue ordering remains Spotify's.
 
 **Playlist editing (2026-10-31).** Song rows now expose an Add-to-playlist action backed by `/api/spotify/playlists` (GET editable playlists, POST `action: "add"` or `action: "create"` with an optional `trackId`). OAuth requests `playlist-modify-private` and `playlist-modify-public`; granted scopes live in `hermes_spotify_scope` and the session exposes `canModifyPlaylists`. Spotify only permits changing owned or collaborative playlists, so the list is filtered to those; missing scope shows a reconnect action, 429 preserves Retry-After, and create-then-add partial failure is reported as a created playlist with the track not added. The dialog is mounted once in `AppShell`; song rows in search, the command palette, album dialogs, artist top tracks, and imported collections use it. Spotify redirect icons were removed from song rows, album/artist cards, the command palette, artist detail, and library rows; playback stays in-app. Artist detail now retries the same public lookup with client credentials when the user token fails, caches successful profiles for 30 minutes, and only falls back to imported data when both tokens fail.
+
+**Phone remote and hosting (2026-10-31).** `resolvePlaybackMode` (`src/lib/spotify/playback-mode.ts`) selects a remote mode for coarse-pointer screens ≤1024 px, inside Capacitor, or with `?mode=remote`; `?mode=sdk` forces the Web Playback SDK. Remote mode swaps `playerRef` for `createRemotePlayer` (`src/lib/spotify/remote-player.ts`), which implements the SDK player interface over Spotify Connect: `/me/player/devices` picks the active device, then `/me/player` plus `/me/player/queue` hydrate the same SDK-shaped state. Play/pause/next/previous/seek/volume target the selected device; the provider polls every 1.5 s while playing and 3.5 s while paused, hydrates an already-playing device on launch, and retries device selection after a 404. No audio is decoded on the phone. The hosted install surface is `src/app/manifest.ts`, `public/icons/*`, `public/sw.js` and PWA metadata in `src/app/layout.tsx`; the service worker caches only hashed static assets and never API or navigation responses. Hosting requires HTTPS and the exact `https://…/api/auth/spotify/callback` redirect in Spotify. A public Spotify app in Development Mode is capped at 25 allowlisted users until Extended Quota Mode is approved. The Android wrapper is Capacitor 8 in `android/`; `capacitor.config.ts` reads `HERMES_MOBILE_URL` and `npx cap sync android` writes it into `capacitor.config.json`, while `mobile-shell/index.html` is the no-URL placeholder. `.github/workflows/android.yml` builds `Hermes-android.apk` on manual dispatch or release publication using the repository variable `HERMES_MOBILE_URL`; the APK is debug-signed and remote-only.
 
 ### 8.6 Close/disconnect
 
@@ -640,7 +650,34 @@ These use the same provider actions as dock/full/floating and sit in a floating 
 - Dialog Shuffle actions start the collection with its original URI order and enable native shuffle after the play; they never pre-randomize a local queue.
 - Availability: the toggle is enabled while a current track exists and the started context had at least two entries. A single search-track context shows it disabled.
 - Player surfaces: full player and Library side panel, icon-first, off/on/busy, `aria-pressed`/`aria-busy`.
-- **Limitation:** the order is Spotify's. Hermes does not maintain a separate local shuffle order; if Spotify's SDK window lags after a toggle, the panel catches up on the 250/1200 ms re-reads. Repeat is whatever the Spotify device has; Hermes has no repeat UI. When Spotify controls a transition (automatic completion with Repeat Track/Context), Hermes records the confirmed result rather than driving it.
+- **Limitation:** the order is Spotify's. Hermes does not maintain a separate local shuffle order; if Spotify's SDK window lags after a toggle, the panel catches up on the 250/1200 ms re-reads. Repeat is whatever the Spotify device has, and the repeat button mirrors it (§8.9.1). When Spotify controls a transition (automatic completion with Repeat Track/Context), Hermes records the confirmed result rather than driving it.
+
+### 8.9.1 Native repeat
+
+Repeat is the same shape as shuffle: Spotify's device setting, mirrored rather than reimplemented.
+
+- `src/lib/spotify/repeat.ts` holds the pure parts: the `off | context | track` type, `nextRepeatMode` (the cycle every Spotify client uses), `isRepeatMode` for validating `repeat_state`, and the state/action labels.
+- The provider exposes `repeat`, `repeatAvailable`, `repeatBusy` and the `cycleRepeat` action. `applyNativeRepeat` sends `PUT /me/player/repeat?state=…&device_id=…` and retries once on 401 with a refreshed token, exactly like `applyNativeShuffle`.
+- The button moves only after Spotify accepts. While a change is in flight `repeatBusy` disables the control and extra presses are ignored; a failure keeps the last confirmed mode, shows a toast and re-reads `GET /me/player`.
+- `syncPlayerPreferences` mirrors `repeat_state` alongside `shuffle_state`, with the same 1.5 s guard so a just-landed local change is not undone. A mode set in another Spotify client therefore appears in Hermes.
+- `repeatAvailable` is true whenever a track is loaded, because repeat applies to a single track as well as a context.
+- Every successful play and every explicit navigation fallback re-asserts the mode **only when it is not `"off"`**. `"off"` is the device default, so re-sending it would overwrite a mode the user set elsewhere.
+- Closing or disconnecting the player resets the local mirror to `"off"`; it never turns the user's repeat mode off on Spotify.
+- Surfaces: the full-player header utility cluster and the Library side panel, through the shared `SpotifyRepeatToggle`. It exposes `data-repeat`, `data-active`, `aria-pressed` and `aria-busy`; the icon is `Repeat1` for track repeat and `Repeat` otherwise.
+- **Limitation:** Hermes has no local loop. If the device rejects the change, the mode stays where Spotify says it is.
+
+### 8.9.2 Liked Songs
+
+- OAuth requests `user-library-modify` in addition to `user-library-read`. `buildSpotifySession` exposes `canModifyLibrary` from the granted scopes, so an account connected before this shipped shows no save control until it reconnects once.
+- `src/lib/spotify/saved-tracks.ts` (server-only) wraps three Spotify calls: `GET /me/tracks/contains` (membership), `PUT /me/tracks` (add) and `DELETE /me/tracks` (remove). Ids go in the request **body** for the writes, so they never reach a proxy or server access log. Spotify's 50-id ceiling is enforced before the request, and `checkSavedTracks` maps Spotify's positional booleans back onto the requested ids so no caller has to align two arrays.
+- `GET/PUT/DELETE /api/spotify/saved-tracks` validates ids, maps 401 to `needs_connect`, 403 to `needs_scope`, preserves `Retry-After` on 429, and is always `no-store`.
+- `useSavedTracksStore` (`src/store/saved-tracks.ts`, not persisted — Spotify owns the truth) caches membership per track id, dedupes in-flight reads, and applies a toggle optimistically. A failed write rolls back to the previous value and toasts the reason; a missing scope asks for a reconnect.
+- **Membership reads are batched.** A result list mounts one button per row, each asking about its own track. `ensureStatus` queues ids and `flushQueuedStatus` sends one `GET` after a 40 ms debounce, draining in Spotify's 50-id batches. A ten-row palette therefore makes one request, not ten.
+- `SpotifySaveButton` renders only when the session is connected **and** granted `user-library-modify`, so a dead heart is never shown. It exposes `data-saved`, `aria-pressed` and `aria-busy`, and takes a `variant`:
+  - `"player"` (default) — `icon-btn` grammar with a tooltip. Surfaces: the full-player header and the Home listening card.
+  - `"row"` — the song-row action cluster grammar, beside Add to Playlist, with the track named in the accessible label (`Add <name> by <artists> to Liked Songs`) and no tooltip, since a tooltip per row in a long list is noise. It calls `stopPropagation` because the row itself is the play target. Surfaces: the command palette, the `/search` results, the Home cover album dialog and the Library collection dialog.
+- The store is cleared on disconnect, so Liked Songs membership never carries into the next account.
+- The legacy `src/components/player/LikeButton.tsx` still writes to the legacy local library store and remains unused by the active Spotify surfaces.
 
 ### 8.10 Instant start feedback
 
@@ -649,6 +686,14 @@ These use the same provider actions as dock/full/floating and sit in a floating 
 - Closing the player clears the pending request, so a request made while connecting cannot start after dismissal.
 - The old “Checking account…” and “Starting playback…” toasts were removed; they were visible loading gates on otherwise instant actions.
 - Measured with a deliberately delayed fake SDK ready (1.5 s): player feedback 1486 ms → 65–76 ms. Audio still begins when Spotify accepts the play request; the UI no longer hides that work.
+
+**Audio start latency (2026-11-20).** The instant feedback above is about the UI; these are the waits before sound:
+
+- The access token is kept fresh in the background (`TOKEN_WARM_MARGIN_MS` 150 s, checked every 45 s and on `visibilitychange`), so a selection does not spend a `/api/spotify/token` round trip inside the click. The click path keeps its own 30 s margin as the correctness floor.
+- `activateElement()` in the gesture removes the CDM handshake from the first play (§8.2).
+- The licence-stall retry chain (`PLAY_RETRY_DELAYS`) now starts at 300 ms instead of 700 ms. A failure is detected from the 450 ms post-play snapshot, so the old first step made a recoverable stall audible as roughly a second of silence. The 20 s intent window and the resume-only mechanism are unchanged.
+- Collection plays are served from the warmed cache (§8.3).
+- What is **not** affected: Spotify's own play-request and buffering time, and anything in remote/Connect mode, where the delay is the Connect round trip to the other device.
 
 ### 8.11 In-page floating player (browser)
 
@@ -1404,6 +1449,10 @@ Hover tooltips are intentionally not rendered as of 2026-10-29: `LiquidTooltip` 
 | `queue-order.test.ts` | pending additions appended after the SDK queue, dedupe/no-op, duplicate forward/back resolution |
 | `sdk-queue.test.ts` | exact SDK order, no local ghosts, duration/metadata merge, episode URL |
 | `queue.test.ts` | legacy shuffle/repeat/next/previous |
+| `repeat.test.ts` | repeat cycle order, `repeat_state` validation, state vs action labels |
+| `saved-tracks.test.ts` | Liked Songs membership mapping, 50-id ceiling, body-not-query ids, scope/rate-limit/network mapping |
+| `saved-tracks-route.test.ts` | saved-tracks route validation, `needs_connect`/`needs_scope`, Retry-After |
+| `saved-tracks-store.test.ts` | batched membership lookups, no re-ask for known ids, optimistic flip and rollback, PUT/DELETE bodies, clear on disconnect |
 | `spotify-auth-route.test.ts` | loopback hops, state errors, callback cookies, concurrent attempts |
 | `spotify-oauth.test.ts` | scopes, return sanitizers, redirect resolution, token/profile retries |
 | `spotify-route.test.ts` | search validation/errors/cache headers/rate limits |
@@ -1562,9 +1611,9 @@ These are product requirements, not incidental implementation details:
 - Manually queued songs are newest-first (Spotify behavior), not FIFO.
 - Home has no inline queue block; the floating Q drawer and the full-player queue panel are complete.
 - Artist playback uses top tracks (Spotify top-tracks endpoint) rather than an infinite artist context.
-- Library imports are one-way into Hermes local storage. Add to Playlist is the only write-back: it creates playlists and adds tracks to owned or collaborative Spotify playlists.
+- Library imports are one-way into Hermes local storage. The write-backs are Add to Playlist (creates playlists, adds tracks to owned or collaborative playlists) and Liked Songs (adds/removes the current track). There is still no remove-from-playlist, rename, reorder or unfollow.
 - Imported library/history are per-browser, not synced across devices.
-- No offline downloads; no native mobile shell yet.
+- No offline downloads. The hosted phone layout and a future Android wrapper are Spotify Connect remotes, not standalone players; mobile browsers cannot use the Web Playback SDK. GitHub can distribute an APK, not an installable iOS build.
 - Legacy demo catalog/player and some legacy UI components still exist in the repo; they are not active in the visible Spotify experience.
 - `.env.example` documents the required Spotify credentials; real values belong in `.env.local` or `%APPDATA%/Hermes/hermes.env`.
 - `AUTH_SECRET` is reserved, not used by the current Spotify auth implementation.
@@ -1631,8 +1680,8 @@ npm run start
 
 ## 22. Current Verification Snapshot
 
-- **Unit:** 212 Vitest tests passing.
-- **E2E:** 92 Playwright tests pass in Chrome using mocks for the Spotify SDK/Web API; typecheck, lint and the production build are clean. The Siri transport test covers the full-player morph, play/pause, volume, track changes and reduced motion; a separate transport test covers the hover circle, click circle persistence, inward Previous/Next spacing, the 1 s submerge after a click and wake; a floating-player test proves it stays visible across Library/Stats/Settings/Home and Home cards and returns after Escape-closing the full player; a browser floating test proves the in-page card appears without any pop-out control; the Electron desktop float is verified separately; the Home test covers the panel wave plus dock/panel hover morphs; the Home docking test proves the dock never renders on Home while non-Home routes keep it; the opened-playlist test asserts all 30 song rows render a Spotify cover; the Stats test covers artist-portrait retry after a transient image failure and 24-hour client caching.
+- **Unit:** 326 Vitest tests passing, including the album/artist collection cache (prefetch-then-play fetches once, warm repeats, one shared in-flight request, a private array per caller, no caching of an empty collection or a failed request), the repeat cycle, `repeat_state` validation, and the Liked Songs library/route/store suites added with native repeat and Liked Songs editing.
+- **E2E:** 123 Playwright tests pass in Chrome using mocks for the Spotify SDK/Web API, including the three device-readiness tests added on 2026-11-20 (a selection after `not_ready` reconnects and sends its play request — the same test times out with no request when the recovery is removed; the SDK element is unlocked on the selection gesture; a hovered album card warms its tracks so the click issues no second album request), the repeat cycle sending `state=context|track|off` to the device without replaying playback, Liked Songs add/remove from the full player with PUT/DELETE bodies, the optimistic flip rolling back on a rejected save, the heart being absent without `user-library-modify`, and a palette row liking a song with one batched membership request for the whole list; typecheck, lint and the production build are clean. The Siri transport test covers the full-player morph, play/pause, volume, track changes and reduced motion; a separate transport test covers the hover circle, click circle persistence, inward Previous/Next spacing, the 1 s submerge after a click and wake; a floating-player test proves it stays visible across Library/Stats/Settings/Home and Home cards and returns after Escape-closing the full player; a browser floating test proves the in-page card appears without any pop-out control; the Electron desktop float is verified separately; the Home test covers the panel wave plus dock/panel hover morphs; the Home docking test proves the dock never renders on Home while non-Home routes keep it; the opened-playlist test asserts all 30 song rows render a Spotify cover; the Stats test covers artist-portrait retry after a transient image failure and 24-hour client caching.
 - **Release audit (2026-10-28):** every primary route, taskbar control, Home card, dialog, keyboard path and phone layout was exercised. The console sweep is clean; live `/search?q=weeknd` returned six real tracks, six albums and six artists with no console errors. Remaining non-blocking polish is limited to small secondary-text contrast/hit areas, non-inert Home-card backgrounds, and the intentionally continuous cover strip under OS reduce-motion.
 - **Instant phases (2026-10-28):** first-play feedback while the SDK connects 1486 ms → 65–76 ms; full-player lyrics 946 ms/7 skeletons → ~60 ms/0; Home Stats 659 ms/13 → ~166 ms/0; Settings 499 ms/13 → ~188 ms/0; repeated album sheet 972 ms → ~55 ms; second search query 953 ms/27 skeletons → ~443 ms/0 with cached repeats instant.
 - **Typecheck:** clean.

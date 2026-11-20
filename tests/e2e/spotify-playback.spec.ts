@@ -153,8 +153,13 @@ const FAKE_SDK = `(() => {
       (this.listeners[event] || []).forEach((callback) => callback(payload));
     }
     connect() {
+      window.__hermesFakeConnects = (window.__hermesFakeConnects || 0) + 1;
       setTimeout(() => this.emit("ready", { device_id: "test-device" }), 10);
       return Promise.resolve(true);
+    }
+    activateElement() {
+      window.__hermesFakeActivations = (window.__hermesFakeActivations || 0) + 1;
+      return Promise.resolve();
     }
     disconnect() {}
     state() {
@@ -1309,6 +1314,348 @@ test.describe("Spotify in-app playback", () => {
     ).toHaveAttribute("aria-pressed", "false");
     expect(replayCount).toBe(0);
   });
+  test("cycles Spotify's native repeat without replaying playback", async ({
+    page,
+  }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+
+    await page.goto("/search");
+    await page.getByRole("textbox", { name: /Search songs/ }).fill("test");
+    const playRequest = page.waitForRequest(
+      (request) =>
+        request.url().includes("/me/player/play") && request.method() === "PUT",
+    );
+    await page
+      .getByRole("button", {
+        name: "Play Test Album by Test Artist in Hermes",
+      })
+      .click();
+    await playRequest;
+
+    await page
+      .getByRole("button", { name: "Open full player" })
+      .first()
+      .click();
+    const full = page.getByTestId("spotify-full-player");
+    const repeat = full
+      .locator("header")
+      .getByRole("button", { name: /repeat/i });
+    await expect(repeat).toHaveAttribute("data-repeat", "off");
+    await expect(repeat).toHaveAttribute("aria-pressed", "false");
+
+    let replayCount = 0;
+    page.on("request", (request) => {
+      if (request.url().includes("/me/player/play")) replayCount += 1;
+    });
+
+    const toContext = page.waitForRequest(
+      (request) =>
+        request.url().includes("/me/player/repeat") &&
+        request.url().includes("state=context"),
+    );
+    await repeat.click();
+    const contextUrl = new URL((await toContext).url());
+    expect(contextUrl.searchParams.get("device_id")).toBe("test-device");
+    await expect(repeat).toHaveAttribute("data-repeat", "context");
+    await expect(repeat).toHaveAttribute("aria-pressed", "true");
+
+    const toTrack = page.waitForRequest(
+      (request) =>
+        request.url().includes("/me/player/repeat") &&
+        request.url().includes("state=track"),
+    );
+    await repeat.click();
+    await toTrack;
+    await expect(repeat).toHaveAttribute("data-repeat", "track");
+    await expect(
+      full.locator("header").getByRole("button", { name: "Turn off repeat" }),
+    ).toBeVisible();
+
+    const toOff = page.waitForRequest(
+      (request) =>
+        request.url().includes("/me/player/repeat") &&
+        request.url().includes("state=off"),
+    );
+    await repeat.click();
+    await toOff;
+    await expect(repeat).toHaveAttribute("data-repeat", "off");
+    await expect(repeat).toHaveAttribute("aria-pressed", "false");
+
+    // Repeat is a device setting: changing it must never restart playback.
+    expect(replayCount).toBe(0);
+  });
+
+  test("adds and removes the current track from Liked Songs", async ({
+    page,
+  }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+    await page.route("**/api/spotify/session", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          configured: true,
+          connected: true,
+          profile: {
+            id: "test-user",
+            displayName: "Premium Listener",
+            imageUrl: null,
+            product: "premium",
+            premium: true,
+          },
+          scopes: ["streaming", "user-library-modify"],
+          canModifyLibrary: true,
+        }),
+      }),
+    );
+
+    let saved = false;
+    const writes: Array<{ method: string; body: unknown }> = [];
+    await page.route("**/api/spotify/saved-tracks**", async (route) => {
+      const request = route.request();
+      if (request.method() === "GET") {
+        const ids = new URL(request.url()).searchParams.get("ids") ?? "";
+        const map: Record<string, boolean> = {};
+        for (const id of ids.split(",").filter(Boolean)) map[id] = saved;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ saved: map }),
+        });
+        return;
+      }
+      writes.push({
+        method: request.method(),
+        body: request.postDataJSON() as unknown,
+      });
+      saved = request.method() === "PUT";
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ saved, trackIds: ["sp-track-1"] }),
+      });
+    });
+
+    await page.goto("/search");
+    await page.getByRole("textbox", { name: /Search songs/ }).fill("test");
+    const playRequest = page.waitForRequest(
+      (request) =>
+        request.url().includes("/me/player/play") && request.method() === "PUT",
+    );
+    await page
+      .getByRole("button", {
+        name: "Play Test Track by Test Artist in Hermes",
+      })
+      .click();
+    await playRequest;
+
+    await page
+      .getByRole("button", { name: "Open full player" })
+      .first()
+      .click();
+    const header = page.getByTestId("spotify-full-player").locator("header");
+
+    const add = header.getByRole("button", { name: "Add to Liked Songs" });
+    await expect(add).toBeVisible();
+    await expect(add).toHaveAttribute("aria-pressed", "false");
+
+    await add.click();
+    const remove = header.getByRole("button", {
+      name: "Remove from Liked Songs",
+    });
+    await expect(remove).toBeVisible();
+    await expect(remove).toHaveAttribute("aria-pressed", "true");
+    expect(writes[0]).toEqual({
+      method: "PUT",
+      body: { trackIds: ["sp-track-1"] },
+    });
+
+    await remove.click();
+    await expect(
+      header.getByRole("button", { name: "Add to Liked Songs" }),
+    ).toBeVisible();
+    expect(writes[1]).toEqual({
+      method: "DELETE",
+      body: { trackIds: ["sp-track-1"] },
+    });
+  });
+
+  test("keeps the saved state when Spotify rejects a Liked Songs change", async ({
+    page,
+  }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+    await page.route("**/api/spotify/session", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          configured: true,
+          connected: true,
+          profile: {
+            id: "test-user",
+            displayName: "Premium Listener",
+            imageUrl: null,
+            product: "premium",
+            premium: true,
+          },
+          scopes: ["streaming", "user-library-modify"],
+          canModifyLibrary: true,
+        }),
+      }),
+    );
+    await page.route("**/api/spotify/saved-tracks**", async (route) => {
+      if (route.request().method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ saved: { "sp-track-1": false } }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 403,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { code: "needs_scope", message: "Reconnect Spotify." },
+          needsScope: true,
+        }),
+      });
+    });
+
+    await page.goto("/search");
+    await page.getByRole("textbox", { name: /Search songs/ }).fill("test");
+    const playRequest = page.waitForRequest(
+      (request) =>
+        request.url().includes("/me/player/play") && request.method() === "PUT",
+    );
+    await page
+      .getByRole("button", {
+        name: "Play Test Track by Test Artist in Hermes",
+      })
+      .click();
+    await playRequest;
+
+    await page
+      .getByRole("button", { name: "Open full player" })
+      .first()
+      .click();
+    const header = page.getByTestId("spotify-full-player").locator("header");
+
+    await header.getByRole("button", { name: "Add to Liked Songs" }).click();
+
+    // The optimistic flip must roll back rather than claim a save that failed.
+    await expect(
+      header.getByRole("button", { name: "Add to Liked Songs" }),
+    ).toHaveAttribute("aria-pressed", "false");
+  });
+
+  test("hides the Liked Songs control without the library scope", async ({
+    page,
+  }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+
+    await page.goto("/search");
+    await page.getByRole("textbox", { name: /Search songs/ }).fill("test");
+    const playRequest = page.waitForRequest(
+      (request) =>
+        request.url().includes("/me/player/play") && request.method() === "PUT",
+    );
+    await page
+      .getByRole("button", {
+        name: "Play Test Track by Test Artist in Hermes",
+      })
+      .click();
+    await playRequest;
+
+    await page
+      .getByRole("button", { name: "Open full player" })
+      .first()
+      .click();
+
+    // A dead heart is worse than no heart: the control is absent entirely.
+    await expect(
+      page
+        .getByTestId("spotify-full-player")
+        .getByRole("button", { name: /Liked Songs/ }),
+    ).toHaveCount(0);
+  });
+
+  test("likes a song from a command palette row", async ({ page }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+    await page.route("**/api/spotify/session", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          configured: true,
+          connected: true,
+          profile: {
+            id: "test-user",
+            displayName: "Premium Listener",
+            imageUrl: null,
+            product: "premium",
+            premium: true,
+          },
+          scopes: ["streaming", "user-library-modify"],
+          canModifyLibrary: true,
+        }),
+      }),
+    );
+
+    const membershipRequests: string[] = [];
+    const writes: Array<{ method: string; body: unknown }> = [];
+    await page.route("**/api/spotify/saved-tracks**", async (route) => {
+      const request = route.request();
+      if (request.method() === "GET") {
+        membershipRequests.push(request.url());
+        const ids = new URL(request.url()).searchParams.get("ids") ?? "";
+        const map: Record<string, boolean> = {};
+        for (const id of ids.split(",").filter(Boolean)) map[id] = false;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ saved: map }),
+        });
+        return;
+      }
+      writes.push({
+        method: request.method(),
+        body: request.postDataJSON() as unknown,
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ saved: true, trackIds: ["sp-track-1"] }),
+      });
+    });
+
+    await page.goto("/search");
+    await page.getByRole("textbox", { name: /Search songs/ }).fill("test");
+
+    const like = page.getByRole("button", {
+      name: "Add Test Track by Test Artist to Liked Songs",
+    });
+    await expect(like).toBeVisible();
+    await expect(like).toHaveAttribute("aria-pressed", "false");
+
+    await like.click();
+    await expect(
+      page.getByRole("button", {
+        name: "Remove Test Track by Test Artist from Liked Songs",
+      }),
+    ).toBeVisible();
+    expect(writes[0]).toEqual({
+      method: "PUT",
+      body: { trackIds: ["sp-track-1"] },
+    });
+
+    // Every row asks about its own track, but they are collected into one
+    // membership request rather than one request per row.
+    expect(membershipRequests).toHaveLength(1);
+    expect(membershipRequests[0]).toContain("sp-track-1");
+    expect(membershipRequests[0]).toContain("sp-track-2");
+  });
+
   test("disables shuffle for a single-track context", async ({ page }) => {
     await mockSpotify(page, { connected: true, premium: true });
 
@@ -3824,7 +4171,7 @@ test.describe("mobile full player", () => {
     page,
   }) => {
     await mockSpotify(page, { connected: true, premium: true });
-    await page.goto("/search");
+    await page.goto("/search?mode=sdk");
     await page
       .getByRole("textbox", { name: /Search songs/ })
       .fill("test");
@@ -4493,4 +4840,121 @@ test.describe("Siri Wave transport", () => {
       .toBeGreaterThan(180);
   });
 
+});
+
+test.describe("device readiness", () => {
+  const counter = (
+    page: import("@playwright/test").Page,
+    key: "__hermesFakeActivations" | "__hermesFakeConnects",
+  ) =>
+    page.evaluate(
+      (name) =>
+        (window as unknown as Record<string, number | undefined>)[name] ?? 0,
+      key,
+    );
+
+  const playFirstTrack = async (page: import("@playwright/test").Page) => {
+    await page.goto("/search");
+    await page.getByRole("textbox", { name: /Search songs/ }).fill("test");
+    await page
+      .getByRole("button", {
+        name: "Play Test Track by Test Artist in Hermes",
+      })
+      .click();
+    await expect(page.getByTestId("spotify-player-bar")).toBeVisible();
+  };
+
+  test("unlocks the SDK element on the selection gesture", async ({
+    page,
+  }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+    await playFirstTrack(page);
+
+    // Spotify's activateElement also provisions the CDM, so the first play
+    // does not pay for the licence handshake on top of the request.
+    await expect
+      .poll(() => counter(page, "__hermesFakeActivations"), {
+        timeout: 4_000,
+      })
+      .toBeGreaterThan(0);
+  });
+
+  test("plays the next selection after the device drops", async ({
+    page,
+  }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+    await playFirstTrack(page);
+    await waitForFakePlayer(page);
+    const connectsBefore = await counter(page, "__hermesFakeConnects");
+
+    // Spotify drops idle web players and another client can take the session
+    // over; the SDK reports not_ready and never reconnects by itself.
+    await page.evaluate(() =>
+      (
+        window as unknown as {
+          __hermesFakePlayer?: {
+            emit: (event: string, payload: unknown) => void;
+          };
+        }
+      ).__hermesFakePlayer?.emit("not_ready", {}),
+    );
+    await expect(page.getByTestId("spotify-player-bar")).toBeHidden();
+
+    const played = page.waitForRequest(
+      (request) =>
+        request.url().includes("/me/player/play") &&
+        request.method() === "PUT",
+    );
+    await page
+      .getByRole("button", {
+        name: "Play Another Song by Another Artist in Hermes",
+      })
+      .click();
+
+    const body = JSON.parse((await played).postData() ?? "{}") as {
+      uris?: string[];
+    };
+    expect(body.uris?.[0]).toBe("spotify:track:sp-track-2");
+    expect(await counter(page, "__hermesFakeConnects")).toBeGreaterThan(
+      connectsBefore,
+    );
+    await expect(page.getByTestId("spotify-player-bar")).toBeVisible();
+  });
+
+  test("warms an album on hover so the play click does not fetch", async ({
+    page,
+  }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+    let albumRequests = 0;
+    await page.route("**/api/spotify/album**", async (route) => {
+      albumRequests += 1;
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          album: TEST_ALBUM,
+          tracks: TEST_ALBUM_TRACKS,
+        }),
+      });
+    });
+
+    await page.goto("/search");
+    await page.getByRole("textbox", { name: /Search songs/ }).fill("test");
+    const card = page.getByRole("button", {
+      name: /Play Test Album by Test Artist in Hermes/,
+    });
+    await card.hover();
+    await expect.poll(() => albumRequests, { timeout: 4_000 }).toBe(1);
+
+    const played = page.waitForRequest(
+      (request) =>
+        request.url().includes("/me/player/play") &&
+        request.method() === "PUT",
+    );
+    await card.click();
+    await played;
+    // The warm cache answered the click; no second album request was made.
+    expect(albumRequests).toBe(1);
+  });
 });

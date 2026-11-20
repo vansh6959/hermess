@@ -6,6 +6,7 @@ import { useSpotifyPlayback } from "@/components/providers/SpotifyPlaybackProvid
 import { useUiStore } from "@/store/ui";
 import { ArtworkImage } from "@/components/ui/ArtworkImage";
 import { SiriPlayButton } from "@/components/player/SiriPlayButton";
+import { SpotifySaveButton } from "@/components/player/SpotifySaveButton";
 import { SpotifyQuickQueue } from "@/components/player/SpotifyQuickQueue";
 import { LiquidSlider } from "@/components/ui/LiquidSlider";
 import { LiquidTooltip } from "@/components/ui/LiquidTooltip";
@@ -139,10 +140,13 @@ export function HomeListening() {
         </span>
       </div>
 
-      <SpotifyVolumeControl
-        className="mt-3 justify-center"
-        sliderClassName="w-[112px]"
-      />
+      <div className="mt-3 flex items-center justify-center gap-2">
+        <SpotifyVolumeControl
+          className="justify-center"
+          sliderClassName="w-[112px]"
+        />
+        <SpotifySaveButton trackId={current.id} className="h-8 w-8" />
+      </div>
 
       {homeSection ? null : (
         <SpotifyQuickQueue

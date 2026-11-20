@@ -36,6 +36,7 @@ describe("Spotify session route", () => {
       profile: null,
       scopes: [],
       canModifyPlaylists: false,
+      canModifyLibrary: false,
     });
   });
 
@@ -60,6 +61,7 @@ describe("Spotify session route", () => {
       },
       scopes: [],
       canModifyPlaylists: false,
+      canModifyLibrary: false,
     });
     expect(JSON.stringify(body)).not.toContain("secret-refresh-token");
   });
@@ -74,6 +76,21 @@ describe("Spotify session route", () => {
     );
     const body = await response.json();
     expect(body.canModifyPlaylists).toBe(true);
+    expect(body.canModifyLibrary).toBe(false);
     expect(body.scopes).toContain("playlist-modify-private");
+  });
+
+  it("reports Liked Songs editing capability from the granted scopes", async () => {
+    vi.stubEnv("SPOTIFY_CLIENT_ID", "a".repeat(32));
+    vi.stubEnv("SPOTIFY_CLIENT_SECRET", "b".repeat(32));
+    const response = await session(
+      request(
+        `hermes_spotify_profile=${profileCookie()}; hermes_spotify_refresh=secret-refresh-token; hermes_spotify_scope=streaming%20user-library-modify`,
+      ),
+    );
+    const body = await response.json();
+    expect(body.canModifyLibrary).toBe(true);
+    expect(body.canModifyPlaylists).toBe(false);
+    expect(body.scopes).toContain("user-library-modify");
   });
 });

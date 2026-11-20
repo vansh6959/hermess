@@ -28,6 +28,8 @@ import { SpotifyLyricsPanel } from "./SpotifyLyricsPanel";
 import { SpotifyQueuePanel } from "./SpotifyQueuePanel";
 import { SpotifyVolumeControl } from "./SpotifyVolumeControl";
 import { SiriPlayButton } from "./SiriPlayButton";
+import { SpotifyRepeatToggle } from "./SpotifyRepeatToggle";
+import { SpotifySaveButton } from "./SpotifySaveButton";
 import { extractArtworkPalette, paletteStyle, useArtworkPalette } from "@/lib/palette";
 import { blurredArtworkUrl } from "@/lib/spotify/artwork-backdrop";
 import { spotifyFallbackPalette } from "@/lib/spotify/artwork";
@@ -351,6 +353,17 @@ export function SpotifyNowPlaying() {
               <Shuffle size={16} />
             </button>
           </LiquidTooltip>
+
+          <SpotifyRepeatToggle
+            tooltipSide="bottom"
+            className="h-9 w-9 bg-white/[0.04]"
+          />
+
+          <SpotifySaveButton
+            trackId={current?.id}
+            tooltipSide="bottom"
+            className="h-9 w-9 bg-white/[0.04]"
+          />
 
           {showLyricsToggle ? (
             <LiquidTooltip

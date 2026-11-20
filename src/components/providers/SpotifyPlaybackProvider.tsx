@@ -35,6 +35,11 @@ import {
 } from "@/lib/spotify/queue-order";
 import { nextQueueFromSdk } from "@/lib/spotify/sdk-queue";
 import {
+  NO_REMOTE_DEVICE_MESSAGE,
+  createRemotePlayer,
+} from "@/lib/spotify/remote-player";
+import { shouldUseRemotePlayback } from "@/lib/spotify/playback-mode";
+import {
   createFloatingChannel,
   isDesktopShell,
   type DesktopFloatingMessage,
@@ -58,6 +63,12 @@ import {
 } from "@/lib/spotify/playback-navigation";
 import { LiquidDialog } from "@/components/ui/LiquidDialog";
 import { LiquidButton } from "@/components/ui/LiquidButton";
+import {
+  isRepeatMode,
+  nextRepeatMode,
+  type SpotifyRepeatMode,
+} from "@/lib/spotify/repeat";
+import { useSavedTracksStore } from "@/store/saved-tracks";
 import { extractArtworkPalette } from "@/lib/palette";
 import { blurredArtworkUrl } from "@/lib/spotify/artwork-backdrop";
 import { spotifyFallbackPalette } from "@/lib/spotify/artwork";
@@ -91,8 +102,12 @@ interface PlaybackState {
   shuffle: boolean;
   shuffleAvailable: boolean;
   shuffleBusy: boolean;
+  repeat: SpotifyRepeatMode;
+  repeatAvailable: boolean;
+  repeatBusy: boolean;
   volume: number;
   muted: boolean;
+  remote: boolean;
 }
 
 interface PlaybackActions {
@@ -103,6 +118,7 @@ interface PlaybackActions {
   next: () => Promise<void>;
   previous: () => Promise<void>;
   toggleShuffle: () => Promise<void>;
+  cycleRepeat: () => Promise<void>;
   seek: (positionMs: number) => Promise<void>;
   openFullPlayer: () => void;
   minimizePlayer: () => void;
@@ -260,7 +276,26 @@ const FALLBACK_CONFIRM_TIMEOUT_MS = 3_500;
 // with a 500 (CDM provisioning/latency), which pauses playback at 0:00. These
 // backoff delays resume automatically instead of making the listener press
 // play repeatedly.
-const PLAY_RETRY_DELAYS = [700, 1_500, 2_800, 4_500, 6_500];
+// The first retry is deliberately short: a licence failure is detected from the
+// 450ms post-play snapshot, so waiting another 700ms made a recoverable stall
+// audible as roughly a second of silence.
+const PLAY_RETRY_DELAYS = [300, 800, 1_600, 2_800, 4_500, 6_500];
+
+// A device can disappear while the tab stays open: Spotify drops idle web
+// players, another client takes the session over, or the socket blips. The SDK
+// then emits `not_ready` and never reconnects on its own, so a later play
+// request would wait for a `ready` that never arrives. These are the backoff
+// delays for re-acquiring a device.
+const DEVICE_RECOVERY_DELAYS = [0, 700, 2_000];
+// How long a play request may sit waiting for a device before the listener is
+// told instead of being left with a silent, apparently-playing UI.
+const PENDING_PLAY_TIMEOUT_MS = 8_000;
+// Click-path freshness: a token this close to expiry is refreshed first.
+const TOKEN_CLICK_MARGIN_MS = 30_000;
+// Background freshness: refreshed well before the click path would have to, so
+// selecting a song never pays for a token round trip.
+const TOKEN_WARM_MARGIN_MS = 150_000;
+const TOKEN_WARM_INTERVAL_MS = 45_000;
 
 export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<SpotifySession | null>(null);
@@ -286,8 +321,13 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
   const [shuffle, setShuffle] = useState(false);
   const [shuffleAvailable, setShuffleAvailable] = useState(false);
   const [shuffleBusy, setShuffleBusy] = useState(false);
+  const [repeat, setRepeat] = useState<SpotifyRepeatMode>("off");
+  const [repeatAvailable, setRepeatAvailable] = useState(false);
+  const [repeatBusy, setRepeatBusy] = useState(false);
   const [volume, setVolumeState] = useState(0.8);
   const [muted, setMuted] = useState(false);
+  const [remote, setRemote] = useState(false);
+  const remoteRef = useRef(false);
   const volumeRef = useRef(0.8);
   const mutedRef = useRef(false);
   const queueRef = useRef<SpotifyNowPlaying[]>([]);
@@ -321,6 +361,9 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
   const shuffleModeRef = useRef(false);
   const shuffleBusyRef = useRef(false);
   const shuffleChangedAtRef = useRef(0);
+  const repeatModeRef = useRef<SpotifyRepeatMode>("off");
+  const repeatBusyRef = useRef(false);
+  const repeatChangedAtRef = useRef(0);
   const positionRef = useRef(0);
   const positionSampledAtRef = useRef(Date.now());
   const playingRef = useRef(false);
@@ -360,7 +403,15 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
   const deviceIdRef = useRef<string | null>(null);
   const activeRef = useRef(false);
   const pendingRef = useRef<SpotifyPlayRequest | null>(null);
+  const pendingWatchdogRef = useRef<number | null>(null);
   const playerInitRef = useRef(false);
+  const elementActivatedRef = useRef(false);
+  const activationWantedRef = useRef(false);
+  const deviceRecoveryRef = useRef<{ attempts: number; timer: number | null }>({
+    attempts: 0,
+    timer: null,
+  });
+  const tokenWarmRef = useRef<Promise<unknown> | null>(null);
   const listeningClockRef = useRef<ListeningClock | null>(null);
 
   const refreshSession = useCallback(async () => {
@@ -390,6 +441,12 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     void refreshSession();
   }, [refreshSession]);
+
+  useEffect(() => {
+    const enabled = shouldUseRemotePlayback();
+    remoteRef.current = enabled;
+    setRemote(enabled);
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -424,7 +481,7 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       if (
         !force &&
         tokenRef.current &&
-        tokenRef.current.expiresAt > Date.now() + 30_000
+        tokenRef.current.expiresAt > Date.now() + TOKEN_CLICK_MARGIN_MS
       ) {
         return tokenRef.current.value;
       }
@@ -484,13 +541,25 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       if (!response.ok || response.status === 204) return;
       const body = (await response.json().catch(() => null)) as {
         shuffle_state?: boolean;
+        repeat_state?: string;
       } | null;
-      if (!body || typeof body.shuffle_state !== "boolean") return;
+      if (!body) return;
       // Do not undo a toggle that is still in flight or just landed.
-      if (Date.now() - shuffleChangedAtRef.current < 1_500) return;
-      if (body.shuffle_state !== shuffleModeRef.current) {
+      if (
+        typeof body.shuffle_state === "boolean" &&
+        Date.now() - shuffleChangedAtRef.current >= 1_500 &&
+        body.shuffle_state !== shuffleModeRef.current
+      ) {
         shuffleModeRef.current = body.shuffle_state;
         setShuffle(body.shuffle_state);
+      }
+      if (
+        isRepeatMode(body.repeat_state) &&
+        Date.now() - repeatChangedAtRef.current >= 1_500 &&
+        body.repeat_state !== repeatModeRef.current
+      ) {
+        repeatModeRef.current = body.repeat_state;
+        setRepeat(body.repeat_state);
       }
     } catch {
       // Preferences are best-effort; the SDK queue remains authoritative.
@@ -545,6 +614,16 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     setShuffle(false);
     setShuffleAvailable(false);
     setShuffleBusy(false);
+  }, []);
+
+  // Repeat is the device's own setting, so closing the player only drops the
+  // local mirror; it never turns the user's repeat mode off on Spotify.
+  const resetRepeatState = useCallback(() => {
+    repeatModeRef.current = "off";
+    repeatBusyRef.current = false;
+    setRepeat("off");
+    setRepeatAvailable(false);
+    setRepeatBusy(false);
   }, []);
 
   const discardNavigationWaiter = useCallback(() => {
@@ -625,6 +704,109 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     }, delay);
     intent.timer = timer;
   }, [clearPlayIntent]);
+
+  // Spotify's unlock for the SDK's own media element. In a user gesture it also
+  // provisions the CDM, which is what the first play would otherwise wait for.
+  // It is called once per player; a remote Connect device has no local element.
+  const activatePlaybackElement = useCallback(() => {
+    if (elementActivatedRef.current || remoteRef.current) return;
+    const player = playerRef.current;
+    if (!player) {
+      // Prewarm has not created the player yet: activate as soon as it exists.
+      activationWantedRef.current = true;
+      return;
+    }
+    activationWantedRef.current = false;
+    elementActivatedRef.current = true;
+    if (typeof player.activateElement !== "function") return;
+    void player.activateElement().catch(() => {
+      // A failed unlock must not block playback; the play request still runs.
+      elementActivatedRef.current = false;
+    });
+  }, []);
+
+  const clearDeviceRecovery = useCallback(() => {
+    const recovery = deviceRecoveryRef.current;
+    if (recovery.timer) window.clearTimeout(recovery.timer);
+    recovery.timer = null;
+    recovery.attempts = 0;
+  }, []);
+
+  // Re-acquire a device after `not_ready`. Each attempt is a plain reconnect;
+  // the SDK answers with a fresh `ready` and a new device id.
+  const recoverDevice = useCallback(() => {
+    const recovery = deviceRecoveryRef.current;
+    if (deviceIdRef.current || recovery.timer) return;
+    if (!playerRef.current) return;
+    if (recovery.attempts >= DEVICE_RECOVERY_DELAYS.length) return;
+    const delay = DEVICE_RECOVERY_DELAYS[recovery.attempts];
+    recovery.attempts += 1;
+    const timer = window.setTimeout(() => {
+      if (deviceRecoveryRef.current.timer !== timer) return;
+      deviceRecoveryRef.current.timer = null;
+      if (deviceIdRef.current) return;
+      void playerRef.current
+        ?.connect()
+        .then((connected) => {
+          // A refused reconnect schedules the next attempt; `ready` cancels
+          // the chain by clearing the recovery state.
+          if (!connected && !deviceIdRef.current) recoverDevice();
+        })
+        .catch(() => undefined);
+    }, delay);
+    recovery.timer = timer;
+  }, []);
+
+  const rollbackPlayback = useCallback(
+    (message: string) => {
+      clearPlayIntent();
+      resetShuffleState();
+      resetRepeatState();
+      resetPlaybackHistory();
+      clearQueue();
+      currentTrackRef.current = null;
+      scrobbleSessionRef.current = null;
+      positionRef.current = 0;
+      positionSampledAtRef.current = Date.now();
+      playingRef.current = false;
+      activeRef.current = false;
+      setActive(false);
+      setCurrent(null);
+      setIsPlaying(false);
+      setPositionMs(0);
+      setDurationMs(0);
+      setView("dock");
+      setError(message);
+      toast(message, "error");
+    },
+    [
+      clearPlayIntent,
+      clearQueue,
+      resetPlaybackHistory,
+      resetRepeatState,
+      resetShuffleState,
+    ],
+  );
+
+  const clearPendingWatchdog = useCallback(() => {
+    if (pendingWatchdogRef.current !== null) {
+      window.clearTimeout(pendingWatchdogRef.current);
+      pendingWatchdogRef.current = null;
+    }
+  }, []);
+
+  // A request parked in `pendingRef` is invisible to the listener: the player
+  // bar already shows the track. If no device arrives, say so instead of
+  // leaving a silent player that looks like it is playing.
+  const armPendingWatchdog = useCallback(() => {
+    clearPendingWatchdog();
+    pendingWatchdogRef.current = window.setTimeout(() => {
+      pendingWatchdogRef.current = null;
+      if (!pendingRef.current) return;
+      pendingRef.current = null;
+      rollbackPlayback("Playback could not start. Try again.");
+    }, PENDING_PLAY_TIMEOUT_MS);
+  }, [clearPendingWatchdog, rollbackPlayback]);
 
   const handleState = useCallback((state: SpotifySdkPlayerState) => {
     if (!activeRef.current) return;
@@ -826,10 +1008,14 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       ) => {
         const hadPending = pendingRef.current !== null;
         pendingRef.current = null;
+        clearPendingWatchdog();
+        clearDeviceRecovery();
         playerInitRef.current = false;
         deviceIdRef.current = null;
+        elementActivatedRef.current = false;
         clearPlayIntent();
         resetShuffleState();
+        resetRepeatState();
         resetPlaybackHistory();
         clearQueue();
         currentTrackRef.current = null;
@@ -860,6 +1046,27 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       };
 
       try {
+        if (remoteRef.current) {
+          const player = createRemotePlayer({
+            getToken: (force) => fetchAccessToken(force, true),
+            onDevice: (device) => {
+              deviceIdRef.current = device?.id ?? null;
+            },
+          });
+          playerRef.current = player;
+          const connected = await player.connect();
+          if (!connected) {
+            failInitialization(NO_REMOTE_DEVICE_MESSAGE, {
+              kind: "error",
+              message: NO_REMOTE_DEVICE_MESSAGE,
+            });
+            return;
+          }
+          setPlayerStatus("ready");
+          void syncPlayerPreferences();
+          return;
+        }
+
         if (isDesktopShell() && !(await supportsDrmPlayback())) {
           failInitialization(
             "Spotify audio needs Widevine, which this desktop build does not include. Play in Chrome or use the Widevine desktop build.",
@@ -894,7 +1101,11 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
           const data = payload as { device_id?: string };
           if (!data.device_id) return;
           deviceIdRef.current = data.device_id;
+          clearDeviceRecovery();
           setPlayerStatus("ready");
+          // A gesture arrived before the device did; unlock the element now
+          // that there is one to unlock.
+          if (activationWantedRef.current) activatePlaybackElement();
           void player
             .setVolume(mutedRef.current ? 0 : volumeRef.current)
             .catch(() => undefined);
@@ -903,8 +1114,12 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
 
         player.addListener("not_ready", () => {
           deviceIdRef.current = null;
+          // The element belongs to the dropped device; the next gesture has to
+          // unlock the new one.
+          elementActivatedRef.current = false;
           clearPlayIntent();
           resetShuffleState();
+          resetRepeatState();
           resetPlaybackHistory();
           clearQueue();
           currentTrackRef.current = null;
@@ -918,6 +1133,11 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
           setCurrent(null);
           setIsPlaying(false);
           setView("dock");
+          // The SDK does not come back on its own. Without this, the next
+          // selection sits in `pendingRef` waiting for a `ready` that the
+          // dropped player will never emit.
+          deviceRecoveryRef.current.attempts = 0;
+          recoverDevice();
         });
 
         player.addListener("player_state_changed", (payload) => {
@@ -965,7 +1185,19 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
         failInitialization(message, { kind: "error", message });
       }
     },
-    [clearPlayIntent, clearQueue, fetchAccessToken, handleState, resetShuffleState, syncPlayerPreferences],
+    [
+      activatePlaybackElement,
+      clearDeviceRecovery,
+      clearPendingWatchdog,
+      clearPlayIntent,
+      clearQueue,
+      fetchAccessToken,
+      handleState,
+      recoverDevice,
+      resetRepeatState,
+      resetShuffleState,
+      syncPlayerPreferences,
+    ],
   );
 
   useEffect(() => {
@@ -984,6 +1216,44 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
 
     return () => window.clearTimeout(timer);
   }, [fetchAccessToken, initializePlayer, session, sessionStatus]);
+
+  // Keep the access token fresh in the background so selecting a song never
+  // waits for `/api/spotify/token`. The click path still has its own 30s
+  // margin; this only makes reaching it unlikely.
+  useEffect(() => {
+    if (sessionStatus !== "ready") return;
+    if (
+      !session?.configured ||
+      !session.connected ||
+      !session.profile?.premium
+    ) {
+      return;
+    }
+
+    const warm = () => {
+      if (document.visibilityState !== "visible") return;
+      if (tokenWarmRef.current) return;
+      const token = tokenRef.current;
+      if (token && token.expiresAt - Date.now() > TOKEN_WARM_MARGIN_MS) return;
+      // Without a token yet, the unforced call joins the prewarm request
+      // instead of issuing a second one.
+      const request = fetchAccessToken(Boolean(token), true).catch(
+        () => undefined,
+      );
+      tokenWarmRef.current = request;
+      void request.finally(() => {
+        if (tokenWarmRef.current === request) tokenWarmRef.current = null;
+      });
+    };
+
+    warm();
+    const timer = window.setInterval(warm, TOKEN_WARM_INTERVAL_MS);
+    document.addEventListener("visibilitychange", warm);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", warm);
+    };
+  }, [fetchAccessToken, session, sessionStatus]);
 
   useEffect(() => {
     volumeRef.current = volume;
@@ -1013,25 +1283,35 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
 
   const sendPlayRequest = useCallback(
     async (body: Record<string, unknown>, signal?: AbortSignal) => {
-      const deviceId = deviceIdRef.current;
+      let deviceId = deviceIdRef.current;
       if (!deviceId) throw new Error("No active player device was found.");
-      const query = `device_id=${encodeURIComponent(deviceId)}`;
-      const send = (token: string) =>
-        fetch(`https://api.spotify.com/v1/me/player/play?${query}`, {
-          method: "PUT",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
+      const send = (token: string, target: string) =>
+        fetch(
+          `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(target)}`,
+          {
+            method: "PUT",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(body),
+            signal,
           },
-          body: JSON.stringify(body),
-          signal,
-        });
+        );
 
       let token = await fetchAccessToken();
-      let response = await send(token);
+      let response = await send(token, deviceId);
       if (response.status === 401) {
         token = await fetchAccessToken(true);
-        response = await send(token);
+        response = await send(token, deviceId);
+      }
+      if (response.status === 404 && remoteRef.current) {
+        await playerRef.current?.connect().catch(() => false);
+        const refreshed = deviceIdRef.current;
+        if (refreshed) {
+          deviceId = refreshed;
+          response = await send(token, deviceId);
+        }
       }
       if (response.status === 404) {
         await fetch("https://api.spotify.com/v1/me/player", {
@@ -1043,7 +1323,7 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
           body: JSON.stringify({ device_ids: [deviceId], play: true }),
           signal,
         });
-        response = await send(token);
+        response = await send(token, deviceId);
       }
       return response;
     },
@@ -1057,6 +1337,31 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       const query = `state=${enabled}&device_id=${encodeURIComponent(deviceId)}`;
       const send = (token: string) =>
         fetch(`https://api.spotify.com/v1/me/player/shuffle?${query}`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      try {
+        let token = await fetchAccessToken();
+        let response = await send(token);
+        if (response.status === 401) {
+          token = await fetchAccessToken(true);
+          response = await send(token);
+        }
+        return response.ok;
+      } catch {
+        return false;
+      }
+    },
+    [fetchAccessToken],
+  );
+
+  const applyNativeRepeat = useCallback(
+    async (mode: SpotifyRepeatMode) => {
+      const deviceId = deviceIdRef.current;
+      if (!deviceId) return false;
+      const query = `state=${mode}&device_id=${encodeURIComponent(deviceId)}`;
+      const send = (token: string) =>
+        fetch(`https://api.spotify.com/v1/me/player/repeat?${query}`, {
           method: "PUT",
           headers: { Authorization: `Bearer ${token}` },
         });
@@ -1097,6 +1402,9 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
         setShuffle(true);
       }
       setShuffleAvailable(nextQueue.length > 1);
+      // Repeat applies to a single track as well, so it is available as soon
+      // as something is loaded.
+      setRepeatAvailable(true);
       const contextUpcoming = removeManualOccurrences(
         nextQueue.slice(initialIndex + 1),
         manualQueue,
@@ -1165,6 +1473,11 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
         void applyNativeShuffle(
           Boolean(request.shuffle) || shuffleModeRef.current,
         );
+        // Only re-assert a repeat mode the user actually chose; "off" is the
+        // device default and must not overwrite a mode set in another client.
+        if (repeatModeRef.current !== "off") {
+          void applyNativeRepeat(repeatModeRef.current);
+        }
 
         // Confirm the selection immediately when the device already reflects
         // it. A stale device snapshot must not undo the optimistic UI.
@@ -1189,42 +1502,26 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
         }, 450);
         window.setTimeout(() => void syncPlayerPreferences(), 900);
       } catch (playbackError) {
-        clearPlayIntent();
-        resetShuffleState();
-        resetPlaybackHistory();
-        clearQueue();
-        currentTrackRef.current = null;
-        scrobbleSessionRef.current = null;
-        positionRef.current = 0;
-        positionSampledAtRef.current = Date.now();
-        playingRef.current = false;
-        activeRef.current = false;
-        setActive(false);
-        setCurrent(null);
-        setIsPlaying(false);
-        setPositionMs(0);
-        setDurationMs(0);
-        setView("dock");
-        const message =
+        rollbackPlayback(
           playbackError instanceof Error
             ? playbackError.message
-            : "Playback failed.";
-        setError(message);
-        toast(message, "error");
+            : "Playback failed.",
+        );
       }
     },
     [
+      applyNativeRepeat,
       applyNativeShuffle,
-      clearPlayIntent,
-      clearQueue,
       handleState,
-      resetShuffleState,
+      rollbackPlayback,
       sendPlayRequest,
     ],
   );
 
   const dispatchPlayback = useCallback(
     (request: SpotifyPlayRequest) => {
+      // This selection supersedes any request still waiting for a device.
+      clearPendingWatchdog();
       if (sessionStatus === "loading") {
         pendingRef.current = request;
         return;
@@ -1246,7 +1543,7 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
         setPrompt({ kind: "premium" });
         return;
       }
-      if (playerStatus === "error") {
+      if (playerStatus === "error" && !remoteRef.current) {
         pendingRef.current = null;
         setPrompt({
           kind: "error",
@@ -1254,6 +1551,11 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
         });
         return;
       }
+
+      // Still inside the click gesture, before anything awaits: unlock the
+      // SDK's media element so the first play does not also pay for the CDM
+      // handshake.
+      activatePlaybackElement();
 
       if (request.track?.imageUrl) {
         void extractArtworkPalette(
@@ -1266,9 +1568,15 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
 
       if (playerStatus !== "ready") {
         pendingRef.current = request;
+        armPendingWatchdog();
         if (!playerInitRef.current) {
           playerInitRef.current = true;
           void initializePlayer();
+        } else if (!deviceIdRef.current) {
+          // The player survived but its device did not. Without a reconnect
+          // this request would wait for a `ready` that never comes.
+          deviceRecoveryRef.current.attempts = 0;
+          recoverDevice();
         }
         return;
       }
@@ -1277,11 +1585,15 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       void playNow(request);
     },
     [
+      activatePlaybackElement,
+      armPendingWatchdog,
       beginPlayback,
+      clearPendingWatchdog,
       error,
       initializePlayer,
       playNow,
       playerStatus,
+      recoverDevice,
       session,
       sessionStatus,
     ],
@@ -1314,9 +1626,31 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     if (playerStatus === "ready" && pendingRef.current) {
       const pending = pendingRef.current;
       pendingRef.current = null;
+      clearPendingWatchdog();
       void playNow(pending);
     }
-  }, [playerStatus, playNow]);
+  }, [clearPendingWatchdog, playerStatus, playNow]);
+
+  // A phone opens with no local SDK state. Adopt whatever the active Spotify
+  // device is already playing so the remote starts in sync.
+  useEffect(() => {
+    if (!remote || playerStatus !== "ready" || activeRef.current) return;
+    let cancelled = false;
+    const hydrate = async () => {
+      const state = await playerRef.current
+        ?.getCurrentState()
+        .catch(() => null);
+      if (cancelled || !state || activeRef.current) return;
+      if (!state.track_window.current_track?.id) return;
+      activeRef.current = true;
+      setActive(true);
+      handleState(state);
+    };
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, [handleState, playerStatus, remote]);
 
   useEffect(() => {
     if (sessionStatus === "ready" && pendingRef.current) {
@@ -1325,13 +1659,18 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
   }, [sessionStatus, dispatchPlayback]);
 
   useEffect(() => {
-    if (!active || !isPlaying) return;
+    if (!active) return;
+    if (!remote && !isPlaying) return;
+    const delay = remote ? (isPlaying ? 1_500 : 3_500) : 1_000;
     const timer = window.setInterval(async () => {
-      const state = await playerRef.current?.getCurrentState();
+      if (document.visibilityState !== "visible") return;
+      const state = await playerRef.current
+        ?.getCurrentState()
+        .catch(() => null);
       if (state) handleState(state);
-    }, 1000);
+    }, delay);
     return () => window.clearInterval(timer);
-  }, [active, isPlaying, handleState]);
+  }, [active, isPlaying, remote, handleState]);
 
   // Keep the shuffle button honest when Spotify is changed from another client
   // or the device restores a previous mode. The queue itself still comes from
@@ -1486,6 +1825,9 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     if (playingRef.current) {
       clearPlayIntent();
     } else {
+      // Resuming is a gesture too, and after a long pause the element may need
+      // unlocking again.
+      activatePlaybackElement();
       beginPlayIntent();
     }
     try {
@@ -1494,11 +1836,17 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       // while audio continued.
       const state = await player.getCurrentState();
       if (state) handleState(state);
-    } catch {
+    } catch (playbackError) {
       clearPlayIntent();
-      setPrompt({ kind: "error", message: "Playback failed." });
+      setPrompt({
+        kind: "error",
+        message:
+          playbackError instanceof Error
+            ? playbackError.message
+            : "Playback failed.",
+      });
     }
-  }, [beginPlayIntent, clearPlayIntent, handleState]);
+  }, [activatePlaybackElement, beginPlayIntent, clearPlayIntent, handleState]);
 
   const currentPositionMs = useCallback(() => {
     const elapsed = playingRef.current
@@ -1582,6 +1930,9 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
           return false;
         }
         void applyNativeShuffle(shuffleModeRef.current);
+        if (repeatModeRef.current !== "off") {
+          void applyNativeRepeat(repeatModeRef.current);
+        }
         const state = await player.getCurrentState().catch(() => null);
         if (state && token === navigationTokenRef.current) {
           handleState(state);
@@ -1593,6 +1944,7 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       }
     },
     [
+      applyNativeRepeat,
       applyNativeShuffle,
       discardNavigationWaiter,
       handleState,
@@ -1897,6 +2249,31 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     }
   }, [applyNativeShuffle, handleState, syncPlayerPreferences]);
 
+  const cycleRepeat = useCallback(async () => {
+    const player = playerRef.current;
+    if (!player || !deviceIdRef.current || !currentTrackRef.current) return;
+    if (repeatBusyRef.current) return;
+
+    const target = nextRepeatMode(repeatModeRef.current);
+    repeatBusyRef.current = true;
+    setRepeatBusy(true);
+    try {
+      const ok = await applyNativeRepeat(target);
+      if (!ok) throw new Error("Could not change repeat.");
+      repeatModeRef.current = target;
+      repeatChangedAtRef.current = Date.now();
+      setRepeat(target);
+      window.setTimeout(() => void syncPlayerPreferences(), 1_000);
+    } catch {
+      // Spotify owns the mode: leave the button on the last confirmed value.
+      toast("Could not change repeat.", "error");
+      void syncPlayerPreferences();
+    } finally {
+      repeatBusyRef.current = false;
+      setRepeatBusy(false);
+    }
+  }, [applyNativeRepeat, syncPlayerPreferences]);
+
   const seek = useCallback(
     async (nextPositionMs: number) => {
       if (!playerRef.current || !durationMs) return;
@@ -1920,7 +2297,9 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     listeningClockRef.current = null;
     activeRef.current = false;
     pendingRef.current = null;
+    clearPendingWatchdog();
     resetShuffleState();
+    resetRepeatState();
     resetPlaybackHistory();
     clearQueue();
     currentTrackRef.current = null;
@@ -1935,7 +2314,13 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     setDurationMs(0);
     setView("dock");
     knownTracksRef.current = new Map();
-  }, [clearPlayIntent, clearQueue, resetShuffleState]);
+  }, [
+    clearPendingWatchdog,
+    clearPlayIntent,
+    clearQueue,
+    resetRepeatState,
+    resetShuffleState,
+  ]);
 
   // Snapshotting the full player's first paint during a view transition
   // stalls the opening frame by ~150ms, so the overlay crossfades instead.
@@ -1978,6 +2363,7 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     activeRef.current = false;
     pendingRef.current = null;
     resetShuffleState();
+    resetRepeatState();
     resetPlaybackHistory();
     clearQueue();
     currentTrackRef.current = null;
@@ -1997,6 +2383,8 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     setPlayerStatus("idle");
     setError(null);
     setPrompt(null);
+    // Liked Songs membership belongs to the account that just left.
+    useSavedTracksStore.getState().clear();
 
     try {
       await fetch("/api/auth/spotify/logout", {
@@ -2008,7 +2396,13 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     }
     await refreshSession();
     toast("Account disconnected.");
-  }, [clearPlayIntent, clearQueue, refreshSession, resetShuffleState]);
+  }, [
+    clearPlayIntent,
+    clearQueue,
+    refreshSession,
+    resetRepeatState,
+    resetShuffleState,
+  ]);
 
   const publishFloatingState = useCallback(() => {
     floatingChannelRef.current?.postMessage({
@@ -2110,7 +2504,14 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     return () => window.clearInterval(timer);
   }, [publishFloatingState]);
 
-  useEffect(() => () => clearPlayIntent(), [clearPlayIntent]);
+  useEffect(
+    () => () => {
+      clearPlayIntent();
+      clearPendingWatchdog();
+      clearDeviceRecovery();
+    },
+    [clearDeviceRecovery, clearPendingWatchdog, clearPlayIntent],
+  );
 
   const stateValue = useMemo<PlaybackState>(
     () => ({
@@ -2132,8 +2533,12 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       shuffle,
       shuffleAvailable,
       shuffleBusy,
+      repeat,
+      repeatAvailable,
+      repeatBusy,
       volume,
       muted,
+      remote,
     }),
     [
       active,
@@ -2149,6 +2554,10 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       positionMs,
       queue,
       queueIndex,
+      remote,
+      repeat,
+      repeatAvailable,
+      repeatBusy,
       session,
       sessionStatus,
       shuffle,
@@ -2168,6 +2577,7 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       next,
       previous,
       toggleShuffle,
+      cycleRepeat,
       seek,
       openFullPlayer,
       minimizePlayer,
@@ -2183,6 +2593,7 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     [
       closePlayer,
       closeFullPlayer,
+      cycleRepeat,
       disconnect,
       dockPlayer,
       minimizePlayer,

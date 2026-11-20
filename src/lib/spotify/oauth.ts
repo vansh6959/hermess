@@ -15,6 +15,7 @@ export const SPOTIFY_SCOPES = [
   "playlist-modify-private",
   "playlist-modify-public",
   "user-library-read",
+  "user-library-modify",
 ].join(" ");
 
 const TOKEN_URL = "https://accounts.spotify.com/api/token";

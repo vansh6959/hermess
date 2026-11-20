@@ -15,6 +15,7 @@ import {
 } from "@/components/providers/SpotifyPlaybackProvider";
 import { useSpotifyHistory } from "@/hooks/useSpotifyHistory";
 import { SiriPlayButton } from "@/components/player/SiriPlayButton";
+import { SpotifyRepeatToggle } from "@/components/player/SpotifyRepeatToggle";
 import { ArtworkImage } from "@/components/ui/ArtworkImage";
 import { LiquidSlider } from "@/components/ui/LiquidSlider";
 import { LiquidTooltip } from "@/components/ui/LiquidTooltip";
@@ -257,6 +258,7 @@ export function LibraryPlaybackPanel() {
                   <Shuffle size={14} />
                 </button>
               </LiquidTooltip>
+              <SpotifyRepeatToggle size={14} className="h-8 w-8" />
               <LiquidTooltip label="Previous">
                 <button
                   type="button"

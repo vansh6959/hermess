@@ -8,6 +8,7 @@ import { toSpotifyArtwork } from "@/lib/spotify/artwork";
 import { formatTime } from "@/lib/utils";
 import { useSpotifyPlaybackActions } from "@/components/providers/SpotifyPlaybackProvider";
 import { AddToPlaylistButton } from "@/components/playlists/AddToPlaylistButton";
+import { SpotifySaveButton } from "@/components/player/SpotifySaveButton";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
 import type { ListeningCover } from "@/hooks/useSpotifyCovers";
 import type {
@@ -306,6 +307,12 @@ export function CoverAlbumDialog({
                       aria-hidden
                     />
                   </button>
+                  <SpotifySaveButton
+                    variant="row"
+                    size={14}
+                    trackId={track.id}
+                    trackLabel={`${track.name} by ${track.artists}`}
+                  />
                   <AddToPlaylistButton track={track} className="mr-2" />
                 </li>
               ))}

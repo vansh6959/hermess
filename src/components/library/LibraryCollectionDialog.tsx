@@ -16,6 +16,7 @@ import {
 } from "@/components/providers/SpotifyPlaybackProvider";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
 import { AddToPlaylistButton } from "@/components/playlists/AddToPlaylistButton";
+import { SpotifySaveButton } from "@/components/player/SpotifySaveButton";
 
 function isPlayable(track: ImportedTrack): boolean {
   return track.source === "spotify" && Boolean(track.id);
@@ -128,6 +129,14 @@ function TrackRow({
         >
           <ListPlus size={14} aria-hidden />
         </button>
+      ) : null}
+      {playable ? (
+        <SpotifySaveButton
+          variant="row"
+          size={14}
+          trackId={track.id}
+          trackLabel={`${track.name} by ${track.artists}`}
+        />
       ) : null}
       {playable ? (
         <AddToPlaylistButton

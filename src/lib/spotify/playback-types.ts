@@ -12,6 +12,7 @@ export interface SpotifySession {
   profile: SpotifyProfileSummary | null;
   scopes?: string[];
   canModifyPlaylists?: boolean;
+  canModifyLibrary?: boolean;
 }
 
 export interface SpotifyNowPlaying {

@@ -16,7 +16,10 @@ import type {
   SpotifyTrackResult,
 } from "@/lib/spotify/types";
 import type { SpotifyNowPlaying } from "@/lib/spotify/playback-types";
-import { loadAlbumQueue } from "@/lib/spotify/playback-collections";
+import {
+  loadAlbumQueue,
+  prefetchAlbumQueue,
+} from "@/lib/spotify/playback-collections";
 import { ArtistDetailDialog } from "@/components/artist/ArtistDetailDialog";
 import { toast } from "@/store/toast";
 import {
@@ -175,6 +178,7 @@ export default function SearchPage() {
                         key={album.id}
                         album={album}
                         onPlay={() => playAlbum(album)}
+                        onPrefetch={() => prefetchAlbumQueue(album.id)}
                       />
                     ))}
                   </div>

@@ -10,9 +10,13 @@ import { cn } from "@/lib/utils";
 import { useUiStore } from "@/store/ui";
 import { toast } from "@/store/toast";
 import type { SpotifyNowPlaying } from "@/lib/spotify/playback-types";
-import { loadAlbumQueue } from "@/lib/spotify/playback-collections";
+import {
+  loadAlbumQueue,
+  prefetchAlbumQueue,
+} from "@/lib/spotify/playback-collections";
 import { ArtistDetailDialog } from "@/components/artist/ArtistDetailDialog";
 import { AddToPlaylistButton } from "@/components/playlists/AddToPlaylistButton";
+import { SpotifySaveButton } from "@/components/player/SpotifySaveButton";
 import type { PlaylistTrack } from "@/lib/spotify/playlist-types";
 import { useSpotifySearch } from "@/hooks/useSpotifySearch";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
@@ -35,6 +39,9 @@ type ResultRow = {
   playlistTrack?: PlaylistTrack;
   run: () => void;
   onQueue?: () => void;
+  // Warmed when the row becomes the active one, by hover or by keyboard, so
+  // activating it does not wait for a collection fetch.
+  prefetch?: () => void;
 };
 
 export function SearchCommand() {
@@ -160,6 +167,7 @@ export function SearchCommand() {
         label: album.name,
         sub: `${album.artists}${album.releaseYear ? ` · ${album.releaseYear}` : ""}`,
         artwork: toSpotifyArtwork(album.imageUrl, album.name),
+        prefetch: () => prefetchAlbumQueue(album.id),
         run: () => {
           close();
           startOrdered(() => loadAlbumQueue(album.id), album.name);
@@ -207,6 +215,13 @@ export function SearchCommand() {
       .getElementById(`search-row-${activeIndex}`)
       ?.scrollIntoView({ block: "nearest" });
   }, [activeIndex, open]);
+
+  // Hover and arrow keys both move the active row, so warming it here covers
+  // mouse and keyboard without a second handler.
+  useEffect(() => {
+    if (!open) return;
+    rows[activeIndex]?.prefetch?.();
+  }, [activeIndex, open, rows]);
 
   if (!mounted) return null;
 
@@ -402,6 +417,14 @@ export function SearchCommand() {
                               >
                                 <ListPlus size={14} aria-hidden />
                               </button>
+                            ) : null}
+                            {row.playlistTrack ? (
+                              <SpotifySaveButton
+                                variant="row"
+                                size={14}
+                                trackId={row.playlistTrack.id}
+                                trackLabel={`${row.playlistTrack.name} by ${row.playlistTrack.artists}`}
+                              />
                             ) : null}
                             {row.playlistTrack ? (
                               <AddToPlaylistButton

@@ -16,6 +16,7 @@ import type {
 import { cn, formatTime } from "@/lib/utils";
 import { ArtworkImage } from "@/components/ui/ArtworkImage";
 import { AddToPlaylistButton } from "@/components/playlists/AddToPlaylistButton";
+import { SpotifySaveButton } from "@/components/player/SpotifySaveButton";
 import { toSpotifyArtwork } from "@/lib/spotify/artwork";
 
 export function SpotifyTrackRow({
@@ -77,6 +78,12 @@ export function SpotifyTrackRow({
           <ListPlus size={14} aria-hidden />
         </button>
       ) : null}
+      <SpotifySaveButton
+        variant="row"
+        size={14}
+        trackId={track.id}
+        trackLabel={`${track.name} by ${track.artists}`}
+      />
       <AddToPlaylistButton track={track} className="mr-1" />
     </div>
   );
@@ -85,10 +92,14 @@ export function SpotifyTrackRow({
 export function SpotifyAlbumCard({
   album,
   onPlay,
+  onPrefetch,
   className,
 }: {
   album: SpotifyAlbumResult;
   onPlay: () => void;
+  // Album playback needs the track list first. Warming it on intent keeps the
+  // click itself from paying for that round trip.
+  onPrefetch?: () => void;
   className?: string;
 }) {
   return (
@@ -96,6 +107,9 @@ export function SpotifyAlbumCard({
       <button
         type="button"
         onClick={onPlay}
+        onPointerEnter={onPrefetch}
+        onPointerDown={onPrefetch}
+        onFocus={onPrefetch}
         className="block w-full text-left focus-visible:outline-none"
         aria-label={`Play ${album.name} by ${album.artists} in Hermes`}
       >
