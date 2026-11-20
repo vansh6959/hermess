@@ -10,14 +10,26 @@ export const metadata: Metadata = {
   description:
     "A dark, liminal liquid-glass music player for your Spotify library, playlists, and synced lyrics.",
   applicationName: "Hermes",
+  manifest: "/manifest.webmanifest",
+  appleWebApp: {
+    capable: true,
+    title: "Hermes",
+    statusBarStyle: "black-translucent",
+  },
   icons: {
-    icon: "/favicon.svg",
+    icon: [
+      { url: "/favicon.svg", type: "image/svg+xml" },
+      { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icons/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: "/icons/apple-touch-icon.png",
   },
 };
 
 export const viewport: Viewport = {
   themeColor: "#06070a",
   colorScheme: "dark",
+  viewportFit: "cover",
 };
 
 export default function RootLayout({

@@ -73,3 +73,7 @@ Desktop.ini
 
 # Local server-side account data
 /.data/
+
+# Android signing keys
+*.jks
+*.keystore
