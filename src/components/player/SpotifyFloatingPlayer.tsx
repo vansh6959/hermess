@@ -52,10 +52,10 @@ export function SpotifyFloatingPlayer() {
     startX: number;
     startY: number;
     moved: boolean;
+    lastX: number;
+    lastY: number;
   } | null>(null);
-  const dragCleanupRef = useRef<(() => void) | null>(null);
   const suppressClickRef = useRef(false);
-  const [dragging, setDragging] = useState(false);
 
   useEffect(() => {
     setDesktopAvailable(Boolean(window.hermesDesktop?.openFloating));
@@ -83,27 +83,6 @@ export function SpotifyFloatingPlayer() {
     return () => window.removeEventListener("resize", handleResize);
   }, [isDesktop, floatingPosition, setFloatingPosition]);
 
-  const finishDrag = () => {
-    const drag = dragRef.current;
-    if (!drag) return;
-    dragRef.current = null;
-    dragCleanupRef.current?.();
-    dragCleanupRef.current = null;
-    setDragging(false);
-    if (drag.moved) {
-      window.setTimeout(() => {
-        suppressClickRef.current = false;
-      }, 380);
-    }
-  };
-
-  useEffect(() => {
-    return () => {
-      dragCleanupRef.current?.();
-      dragCleanupRef.current = null;
-    };
-  }, []);
-
   useEffect(() => {
     const element = cardRef.current;
     if (!element) return;
@@ -126,7 +105,7 @@ export function SpotifyFloatingPlayer() {
       ? { left: floatingPosition.x, top: floatingPosition.y, width: CARD_WIDTH }
       : undefined;
 
-  const startDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+  const onDragPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!isDesktop || !cardRef.current || event.button !== 0) return;
     const rect = cardRef.current.getBoundingClientRect();
     dragRef.current = {
@@ -135,39 +114,54 @@ export function SpotifyFloatingPlayer() {
       startX: event.clientX,
       startY: event.clientY,
       moved: false,
+      lastX: floatingPosition?.x ?? rect.left,
+      lastY: floatingPosition?.y ?? rect.top,
     };
+    // Capture so the element keeps receiving events even when the cursor leaves it
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
 
-    const onMove = (moveEvent: PointerEvent) => {
-      const drag = dragRef.current;
-      if (!drag || !cardRef.current) return;
-      if (!drag.moved) {
-        const distance = Math.hypot(
-          moveEvent.clientX - drag.startX,
-          moveEvent.clientY - drag.startY,
-        );
-        if (distance < 4) return;
-        drag.moved = true;
-        suppressClickRef.current = true;
-        setDragging(true);
-      }
-      const width = cardRef.current.offsetWidth;
-      const height = cardRef.current.offsetHeight;
-      setFloatingPosition({
-        x: clamp(moveEvent.clientX - drag.dx, 8, window.innerWidth - width - 8),
-        y: clamp(moveEvent.clientY - drag.dy, 8, window.innerHeight - height - 8),
-      });
-    };
+  const onDragPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || !cardRef.current) return;
+    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
 
-    const onUp = () => finishDrag();
+    if (!drag.moved) {
+      const dist = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
+      if (dist < 4) return;
+      drag.moved = true;
+      suppressClickRef.current = true;
+      // Apply drag styles directly — no re-render needed
+      cardRef.current.style.cursor = "grabbing";
+      cardRef.current.style.userSelect = "none";
+      cardRef.current.style.transition = "none";
+    }
 
-    window.addEventListener("pointermove", onMove, { passive: true });
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
-    dragCleanupRef.current = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
-    };
+    const w = cardRef.current.offsetWidth;
+    const h = cardRef.current.offsetHeight;
+    const x = clamp(event.clientX - drag.dx, 8, window.innerWidth - w - 8);
+    const y = clamp(event.clientY - drag.dy, 8, window.innerHeight - h - 8);
+    drag.lastX = x;
+    drag.lastY = y;
+    // Direct DOM update — zero React re-renders during drag
+    cardRef.current.style.left = `${x}px`;
+    cardRef.current.style.top = `${y}px`;
+  };
+
+  const onDragPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    event.currentTarget.releasePointerCapture(event.pointerId);
+    dragRef.current = null;
+    if (cardRef.current) {
+      cardRef.current.style.cursor = "";
+      cardRef.current.style.userSelect = "";
+    }
+    if (drag.moved) {
+      // Single React state sync at the end of the drag
+      setFloatingPosition({ x: drag.lastX, y: drag.lastY });
+      window.setTimeout(() => { suppressClickRef.current = false; }, 180);
+    }
   };
 
   return (
@@ -180,7 +174,6 @@ export function SpotifyFloatingPlayer() {
         isDesktop
           ? "cursor-default"
           : "inset-x-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom))] w-auto",
-        dragging && "cursor-grabbing transition-none select-none",
       )}
       aria-label="Floating player"
       role="region"
@@ -196,9 +189,12 @@ export function SpotifyFloatingPlayer() {
         <div
           className={cn(
             "flex min-w-0 flex-1 items-start gap-2.5",
-            isDesktop && (dragging ? "cursor-grabbing" : "cursor-grab"),
+            isDesktop && "cursor-grab",
           )}
-          onPointerDown={startDrag}
+          onPointerDown={onDragPointerDown}
+          onPointerMove={onDragPointerMove}
+          onPointerUp={onDragPointerUp}
+          onPointerCancel={onDragPointerUp}
           onDragStart={(event) => event.preventDefault()}
         >
           <button
