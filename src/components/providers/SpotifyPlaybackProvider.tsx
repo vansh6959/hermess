@@ -69,6 +69,11 @@ import {
   type SpotifyRepeatMode,
 } from "@/lib/spotify/repeat";
 import { useSavedTracksStore } from "@/store/saved-tracks";
+import {
+  activeDeviceId as pickActiveDeviceId,
+  mapSpotifyDevices,
+  type SpotifyPlaybackDevice,
+} from "@/lib/spotify/devices";
 import { extractArtworkPalette } from "@/lib/palette";
 import { blurredArtworkUrl } from "@/lib/spotify/artwork-backdrop";
 import { spotifyFallbackPalette } from "@/lib/spotify/artwork";
@@ -81,6 +86,7 @@ import type {
 
 type SessionStatus = "loading" | "ready";
 type PlayerStatus = "idle" | "connecting" | "ready" | "error";
+type DevicesStatus = "idle" | "loading" | "ready" | "error";
 export type SpotifyPlayerView = "dock" | "full" | "floating";
 
 interface PlaybackState {
@@ -105,6 +111,12 @@ interface PlaybackState {
   repeat: SpotifyRepeatMode;
   repeatAvailable: boolean;
   repeatBusy: boolean;
+  devices: SpotifyPlaybackDevice[];
+  devicesStatus: DevicesStatus;
+  /** The device Spotify reports as active, or this tab's device when playing here. */
+  activeDeviceId: string | null;
+  /** The device id a transfer is currently in flight for. */
+  transferringDeviceId: string | null;
   volume: number;
   muted: boolean;
   remote: boolean;
@@ -119,6 +131,8 @@ interface PlaybackActions {
   previous: () => Promise<void>;
   toggleShuffle: () => Promise<void>;
   cycleRepeat: () => Promise<void>;
+  refreshDevices: () => Promise<void>;
+  transferPlayback: (deviceId: string) => Promise<void>;
   seek: (positionMs: number) => Promise<void>;
   openFullPlayer: () => void;
   minimizePlayer: () => void;
@@ -324,6 +338,12 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
   const [repeat, setRepeat] = useState<SpotifyRepeatMode>("off");
   const [repeatAvailable, setRepeatAvailable] = useState(false);
   const [repeatBusy, setRepeatBusy] = useState(false);
+  const [devices, setDevices] = useState<SpotifyPlaybackDevice[]>([]);
+  const [devicesStatus, setDevicesStatus] =
+    useState<DevicesStatus>("idle");
+  const [transferringDeviceId, setTransferringDeviceId] = useState<
+    string | null
+  >(null);
   const [volume, setVolumeState] = useState(0.8);
   const [muted, setMuted] = useState(false);
   const [remote, setRemote] = useState(false);
@@ -401,6 +421,21 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
   const sessionRef = useRef<SpotifySession | null>(null);
   const playerRef = useRef<SpotifySdkPlayer | null>(null);
   const deviceIdRef = useRef<string | null>(null);
+  // The Web Playback SDK player this tab owns, kept while another device is
+  // being controlled so switching back needs no re-initialisation.
+  const sdkPlayerRef = useRef<SpotifySdkPlayer | null>(null);
+  const sdkDeviceIdRef = useRef<string | null>(null);
+  // Set when state was restored from Spotify rather than started here: the
+  // first play has to hand playback to this tab instead of toggling a device
+  // that is not ours.
+  const resumeIntentRef = useRef(false);
+  const restoreAttemptedRef = useRef(false);
+  // Play pressed on a restored session before this tab had a device: the
+  // handover runs as soon as one registers.
+  const resumeWhenReadyRef = useRef(false);
+  const transferPlaybackRef = useRef<(deviceId: string) => Promise<void>>(
+    async () => {},
+  );
   const activeRef = useRef(false);
   const pendingRef = useRef<SpotifyPlayRequest | null>(null);
   const pendingWatchdogRef = useRef<number | null>(null);
@@ -996,6 +1031,7 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
 
   handleStateRef.current = handleState;
 
+
   const initializePlayer = useCallback(
     async (warm = false) => {
       if (playerRef.current) return;
@@ -1096,11 +1132,20 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
           volume: mutedRef.current ? 0 : volumeRef.current,
         });
         playerRef.current = player;
+        sdkPlayerRef.current = player;
 
         player.addListener("ready", (payload) => {
           const data = payload as { device_id?: string };
           if (!data.device_id) return;
           deviceIdRef.current = data.device_id;
+          sdkDeviceIdRef.current = data.device_id;
+          void refreshDevices();
+          // A play pressed while this tab had no device yet is honoured now
+          // rather than silently dropped.
+          if (resumeWhenReadyRef.current) {
+            resumeWhenReadyRef.current = false;
+            void transferPlaybackRef.current(data.device_id);
+          }
           clearDeviceRecovery();
           setPlayerStatus("ready");
           // A gesture arrived before the device did; unlock the element now
@@ -1113,7 +1158,11 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
         });
 
         player.addListener("not_ready", () => {
+          // Only this tab's device went away; a device being controlled over
+          // Connect is unaffected.
+          if (playerRef.current !== sdkPlayerRef.current) return;
           deviceIdRef.current = null;
+          sdkDeviceIdRef.current = null;
           // The element belongs to the dropped device; the next gesture has to
           // unlock the new one.
           elementActivatedRef.current = false;
@@ -1216,6 +1265,7 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
 
     return () => window.clearTimeout(timer);
   }, [fetchAccessToken, initializePlayer, session, sessionStatus]);
+
 
   // Keep the access token fresh in the background so selecting a song never
   // waits for `/api/spotify/token`. The click path still has its own 30s
@@ -1380,9 +1430,194 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     [fetchAccessToken],
   );
 
+  const refreshDevices = useCallback(async () => {
+    setDevicesStatus((current) => (current === "ready" ? current : "loading"));
+    try {
+      const token = await fetchAccessToken(false, true);
+      const response = await fetch(
+        "https://api.spotify.com/v1/me/player/devices",
+        { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
+      );
+      if (!response.ok) {
+        setDevicesStatus("error");
+        return;
+      }
+      const payload = await response.json().catch(() => null);
+      const mapped = mapSpotifyDevices(payload, sdkDeviceIdRef.current);
+      setDevices(mapped);
+      setDevicesStatus("ready");
+    } catch {
+      setDevicesStatus("error");
+    }
+  }, [fetchAccessToken]);
+
+  /**
+   * Hands playback to another Spotify device. Spotify keeps the queue, context
+   * and position, so this is a transfer rather than a fresh play: Hermes never
+   * rebuilds the queue to move rooms.
+   */
+  const transferPlayback = useCallback(
+    async (targetDeviceId: string) => {
+      if (!targetDeviceId || transferringDeviceId) return;
+      setTransferringDeviceId(targetDeviceId);
+      try {
+        const token = await fetchAccessToken(false, true);
+        const response = await fetch("https://api.spotify.com/v1/me/player", {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            device_ids: [targetDeviceId],
+            play: playingRef.current || resumeIntentRef.current,
+          }),
+        });
+        if (!response.ok && response.status !== 204) {
+          throw new Error("Spotify refused the device change.");
+        }
+
+        // A transfer is the one thing that resumes a restored session.
+        resumeIntentRef.current = false;
+        deviceIdRef.current = targetDeviceId;
+
+        const toThisTab =
+          Boolean(sdkDeviceIdRef.current) &&
+          targetDeviceId === sdkDeviceIdRef.current;
+        if (toThisTab) {
+          if (sdkPlayerRef.current) playerRef.current = sdkPlayerRef.current;
+          remoteRef.current = shouldUseRemotePlayback();
+          setRemote(remoteRef.current);
+        } else {
+          // Control the chosen device over Connect. The SDK player stays alive
+          // so coming back to this tab needs no re-initialisation.
+          playerRef.current = createRemotePlayer({
+            getToken: (force) => fetchAccessToken(force, true),
+            deviceId: targetDeviceId,
+            onDevice: (device) => {
+              deviceIdRef.current = device?.id ?? null;
+            },
+          });
+          remoteRef.current = true;
+          setRemote(true);
+        }
+
+        setPlayerStatus("ready");
+        activeRef.current = true;
+        setActive(true);
+
+        const reconcile = async () => {
+          const state = await playerRef.current
+            ?.getCurrentState()
+            .catch(() => null);
+          if (state) handleState(state);
+          void refreshDevices();
+          void syncPlayerPreferences();
+        };
+        window.setTimeout(() => void reconcile(), 400);
+        window.setTimeout(() => void reconcile(), 1_200);
+      } catch (transferError) {
+        toast(
+          transferError instanceof Error
+            ? transferError.message
+            : "Could not change the playback device.",
+          "error",
+        );
+        void refreshDevices();
+      } finally {
+        setTransferringDeviceId(null);
+      }
+    },
+    [
+      fetchAccessToken,
+      handleState,
+      refreshDevices,
+      syncPlayerPreferences,
+      transferringDeviceId,
+    ],
+  );
+
+  // The SDK's ready listener is created before this callback exists, so it
+  // reaches the current one through a ref.
+  transferPlaybackRef.current = transferPlayback;
+
+  /**
+   * Playback state does not survive a reload, but Spotify's does. On startup
+   * Hermes reads the account's current playback and adopts it, so refreshing
+   * the page no longer loses the song, position and queue.
+   *
+   * It never starts audio: a page load is not a gesture, and browsers would
+   * block it anyway. If the audio is live on another device Hermes controls
+   * that device; otherwise the first play hands playback to this tab.
+   */
+  const restoreFromSpotify = useCallback(async () => {
+    if (activeRef.current || pendingRef.current) return;
+    try {
+      let reportedDeviceId: string | null = null;
+      const reader = createRemotePlayer({
+        getToken: (force) => fetchAccessToken(force, true),
+        onDevice: (device) => {
+          reportedDeviceId = device?.id ?? null;
+        },
+      });
+      const state = await reader.getCurrentState();
+      // A play started while the read was in flight owns the player now.
+      if (!state || activeRef.current || pendingRef.current) return;
+
+      const ownDeviceId = sdkDeviceIdRef.current;
+      const onThisTab = Boolean(
+        reportedDeviceId && ownDeviceId && reportedDeviceId === ownDeviceId,
+      );
+
+      activeRef.current = true;
+      setActive(true);
+
+      if (!state.paused && reportedDeviceId && !onThisTab) {
+        // Audio is genuinely playing somewhere else: control that device
+        // rather than pretending this tab owns it.
+        playerRef.current = createRemotePlayer({
+          getToken: (force) => fetchAccessToken(force, true),
+          deviceId: reportedDeviceId,
+          onDevice: (device) => {
+            deviceIdRef.current = device?.id ?? null;
+          },
+        });
+        deviceIdRef.current = reportedDeviceId;
+        remoteRef.current = true;
+        setRemote(true);
+        setPlayerStatus("ready");
+      } else if (!onThisTab) {
+        resumeIntentRef.current = true;
+      }
+
+      handleState(state);
+      void refreshDevices();
+      void syncPlayerPreferences();
+    } catch {
+      // Restoring is best-effort; without it the app simply starts idle.
+    }
+  }, [fetchAccessToken, handleState, refreshDevices, syncPlayerPreferences]);
+
+  // Adopt whatever the account is already playing, once per connected session.
+  useEffect(() => {
+    if (sessionStatus !== "ready") return;
+    if (
+      !session?.configured ||
+      !session.connected ||
+      !session.profile?.premium
+    ) {
+      return;
+    }
+    if (restoreAttemptedRef.current) return;
+    restoreAttemptedRef.current = true;
+    void restoreFromSpotify();
+  }, [restoreFromSpotify, session, sessionStatus]);
+
   const beginPlayback = useCallback(
     (request: SpotifyPlayRequest) => {
       cancelNavigation();
+      // An explicit play replaces whatever was restored.
+      resumeIntentRef.current = false;
       const { nextQueue, initialIndex, startTrack } = resolvePlayStart(request);
       currentTrackRef.current = startTrack;
       positionRef.current = 0;
@@ -1820,6 +2055,27 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
   );
 
   const togglePlay = useCallback(async () => {
+    // A session restored from Spotify is not playing on this tab yet, so the
+    // first press hands playback here instead of toggling a device we do not
+    // own. Spotify keeps the queue, context and position across the handover.
+    if (resumeIntentRef.current && !playingRef.current) {
+      activatePlaybackElement();
+      beginPlayIntent();
+      const target = sdkDeviceIdRef.current;
+      if (target) {
+        await transferPlayback(target);
+        return;
+      }
+      // No device for this tab yet. Remember the press and start the player;
+      // the ready listener completes the handover.
+      resumeWhenReadyRef.current = true;
+      if (!playerRef.current && !playerInitRef.current) {
+        playerInitRef.current = true;
+        void initializePlayer();
+      }
+      return;
+    }
+
     const player = playerRef.current;
     if (!player) return;
     if (playingRef.current) {
@@ -1846,7 +2102,14 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
             : "Playback failed.",
       });
     }
-  }, [activatePlaybackElement, beginPlayIntent, clearPlayIntent, handleState]);
+  }, [
+    activatePlaybackElement,
+    beginPlayIntent,
+    clearPlayIntent,
+    handleState,
+    initializePlayer,
+    transferPlayback,
+  ]);
 
   const currentPositionMs = useCallback(() => {
     const elapsed = playingRef.current
@@ -2383,6 +2646,12 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     setPlayerStatus("idle");
     setError(null);
     setPrompt(null);
+    sdkPlayerRef.current = null;
+    sdkDeviceIdRef.current = null;
+    resumeIntentRef.current = false;
+    restoreAttemptedRef.current = false;
+    setDevices([]);
+    setDevicesStatus("idle");
     // Liked Songs membership belongs to the account that just left.
     useSavedTracksStore.getState().clear();
 
@@ -2513,6 +2782,8 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
     [clearDeviceRecovery, clearPendingWatchdog, clearPlayIntent],
   );
 
+  const activeDeviceId = useMemo(() => pickActiveDeviceId(devices), [devices]);
+
   const stateValue = useMemo<PlaybackState>(
     () => ({
       session,
@@ -2536,6 +2807,10 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       repeat,
       repeatAvailable,
       repeatBusy,
+      devices,
+      devicesStatus,
+      activeDeviceId,
+      transferringDeviceId,
       volume,
       muted,
       remote,
@@ -2552,6 +2827,9 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       muted,
       playerStatus,
       positionMs,
+      activeDeviceId,
+      devices,
+      devicesStatus,
       queue,
       queueIndex,
       remote,
@@ -2559,6 +2837,7 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       repeatAvailable,
       repeatBusy,
       session,
+      transferringDeviceId,
       sessionStatus,
       shuffle,
       shuffleAvailable,
@@ -2578,6 +2857,8 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       previous,
       toggleShuffle,
       cycleRepeat,
+      refreshDevices,
+      transferPlayback,
       seek,
       openFullPlayer,
       minimizePlayer,
@@ -2602,8 +2883,10 @@ export function SpotifyPlaybackProvider({ children }: { children: ReactNode }) {
       playFromQueue,
       previous,
       queueTrack,
+      refreshDevices,
       refreshSession,
       requestPlay,
+      transferPlayback,
       seek,
       setFloatingPosition,
       setVolume,

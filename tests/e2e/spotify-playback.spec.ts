@@ -1237,7 +1237,7 @@ test.describe("Spotify in-app playback", () => {
     );
     await expect(
       panel
-        .getByRole("button", { name: "Play First Song" })
+        .getByRole("button", { name: "Pause First Song" })
         .getByTestId("audio-pulse"),
     ).toBeVisible();
     await expect(
@@ -1245,6 +1245,37 @@ test.describe("Spotify in-app playback", () => {
         .getByRole("button", { name: "Play Second Song" })
         .getByTestId("audio-pulse"),
     ).toHaveCount(0);
+
+    await page.evaluate(() => {
+      const player = (window as unknown as {
+        __hermesFakePlayer?: {
+          position: number;
+          togglePlay: () => Promise<void>;
+          getCurrentState: () => Promise<unknown>;
+          state: () => Record<string, unknown>;
+        };
+        __hermesToggleCount?: number;
+      }).__hermesFakePlayer!;
+      player.position = 12_000;
+      player.togglePlay = () => {
+        (window as unknown as { __hermesToggleCount?: number }).__hermesToggleCount =
+          ((window as unknown as { __hermesToggleCount?: number }).__hermesToggleCount ?? 0) + 1;
+        return Promise.resolve();
+      };
+      player.getCurrentState = () => Promise.resolve({ ...player.state(), paused: true });
+    });
+    const playBodyBeforePause = calls.lastPlayBody();
+    await panel.getByRole("button", { name: "Pause First Song" }).click();
+    await expect.poll(() => page.evaluate(() =>
+      (window as unknown as { __hermesToggleCount?: number }).__hermesToggleCount ?? 0,
+    )).toBe(1);
+    expect(calls.lastPlayBody()).toBe(playBodyBeforePause);
+    expect(await page.evaluate(() =>
+      (window as unknown as { __hermesFakePlayer?: { position: number } })
+        .__hermesFakePlayer!.position,
+    )).toBe(12_000);
+    await expect(panel.getByRole("button", { name: "Play First Song" })).toBeVisible();
+    await expect(panel.getByTestId("audio-pulse")).toHaveCount(0);
   });
   test("toggles Spotify's native shuffle without replaying playback", async ({
     page,
@@ -1654,6 +1685,233 @@ test.describe("Spotify in-app playback", () => {
     expect(membershipRequests).toHaveLength(1);
     expect(membershipRequests[0]).toContain("sp-track-1");
     expect(membershipRequests[0]).toContain("sp-track-2");
+  });
+
+  test("moves playback to another Spotify device", async ({ page }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+
+    let activeDevice = "test-device";
+    const transfers: Array<Record<string, unknown>> = [];
+
+    await page.route(
+      "https://api.spotify.com/v1/me/player/devices**",
+      async (route) => {
+        if (route.request().method() === "OPTIONS") {
+          await route.fulfill({ status: 204, headers: CORS_HEADERS });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({
+            devices: [
+              {
+                id: "test-device",
+                name: "Hermes Web Player",
+                type: "Computer",
+                is_active: activeDevice === "test-device",
+              },
+              {
+                id: "phone-1",
+                name: "Pixel 8",
+                type: "Smartphone",
+                is_active: activeDevice === "phone-1",
+              },
+              {
+                id: "locked-1",
+                name: "Hotel TV",
+                type: "TV",
+                is_restricted: true,
+              },
+            ],
+          }),
+        });
+      },
+    );
+
+    await page.route("https://api.spotify.com/v1/me/player", async (route) => {
+      const request = route.request();
+      if (request.method() === "PUT") {
+        const body = request.postDataJSON() as Record<string, unknown>;
+        transfers.push(body);
+        const ids = body.device_ids as string[] | undefined;
+        if (ids?.[0]) activeDevice = ids[0];
+        await route.fulfill({ status: 204, headers: CORS_HEADERS });
+        return;
+      }
+      await route.fulfill({ status: 204, headers: CORS_HEADERS });
+    });
+
+    await page.goto("/search");
+    await page.getByRole("textbox", { name: /Search songs/ }).fill("test");
+    const playRequest = page.waitForRequest(
+      (request) =>
+        request.url().includes("/me/player/play") && request.method() === "PUT",
+    );
+    await page
+      .getByRole("button", {
+        name: "Play Test Track by Test Artist in Hermes",
+      })
+      .click();
+    await playRequest;
+
+    await page
+      .getByRole("button", { name: "Open full player" })
+      .first()
+      .click();
+    const full = page.getByTestId("spotify-full-player");
+
+    const picker = full.getByRole("button", {
+      name: "Playing on Hermes Web Player",
+    });
+    await expect(picker).toBeVisible();
+    await picker.click();
+
+    const menu = full.getByRole("menu", { name: "Spotify devices" });
+    await expect(menu).toBeVisible();
+
+    // This browser is listed first and marked as the one playing.
+    await expect(
+      menu.getByRole("menuitemradio", { name: /Hermes Web Player/ }),
+    ).toHaveAttribute("aria-checked", "true");
+
+    // A device Spotify marks restricted cannot be controlled, so it is shown
+    // but not selectable.
+    await expect(
+      menu.getByRole("menuitemradio", { name: /Hotel TV/ }),
+    ).toBeDisabled();
+
+    const transferRequest = page.waitForRequest(
+      (request) =>
+        request.url().endsWith("/v1/me/player") && request.method() === "PUT",
+    );
+    await menu.getByRole("menuitemradio", { name: /Pixel 8/ }).click();
+    await transferRequest;
+
+    expect(transfers[0]?.device_ids).toEqual(["phone-1"]);
+    // Spotify keeps the queue and position across a transfer, so Hermes must
+    // not send a play request to move rooms.
+    expect(transfers[0]).not.toHaveProperty("uris");
+
+    await expect(
+      full.getByRole("button", { name: "Playing on Pixel 8" }),
+    ).toBeVisible();
+  });
+
+  test("restores the song playing on the account after a reload", async ({
+    page,
+  }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+
+    const transfers: Array<Record<string, unknown>> = [];
+
+    await page.route(
+      "https://api.spotify.com/v1/me/player/devices**",
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({
+            devices: [
+              {
+                id: "test-device",
+                name: "Hermes Web Player",
+                type: "Computer",
+              },
+            ],
+          }),
+        });
+      },
+    );
+
+    await page.route(
+      "https://api.spotify.com/v1/me/player**",
+      async (route) => {
+        const request = route.request();
+        const url = request.url();
+        if (url.includes("/me/player/devices")) {
+          await route.fallback();
+          return;
+        }
+        if (url.includes("/me/player/queue")) {
+          await route.fulfill({
+            status: 200,
+            headers: CORS_HEADERS,
+            contentType: "application/json",
+            body: JSON.stringify({
+              queue: [
+                {
+                  id: "sp-track-2",
+                  uri: "spotify:track:sp-track-2",
+                  name: "Another Song",
+                  duration_ms: 200_000,
+                  artists: [{ name: "Test Artist" }],
+                  album: { name: "Test Album", images: [] },
+                },
+              ],
+            }),
+          });
+          return;
+        }
+        if (request.method() === "PUT" && url.endsWith("/v1/me/player")) {
+          transfers.push(request.postDataJSON() as Record<string, unknown>);
+          await route.fulfill({ status: 204, headers: CORS_HEADERS });
+          return;
+        }
+        if (request.method() !== "GET") {
+          await route.fulfill({ status: 204, headers: CORS_HEADERS });
+          return;
+        }
+        // What the account was playing before the page was reloaded.
+        await route.fulfill({
+          status: 200,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({
+            is_playing: false,
+            progress_ms: 42_000,
+            shuffle_state: false,
+            repeat_state: "off",
+            device: { id: "old-device", name: "Phone", type: "Smartphone" },
+            item: {
+              id: "sp-track-1",
+              uri: "spotify:track:sp-track-1",
+              name: "Test Track",
+              duration_ms: 180_000,
+              artists: [{ name: "Test Artist" }],
+              album: { name: "Test Album", images: [] },
+            },
+          }),
+        });
+      },
+    );
+
+    // A fresh load, with nothing played in this tab.
+    await page.goto("/");
+
+    await expect(
+      page.getByRole("heading", { name: "Test Track" }),
+    ).toBeVisible();
+
+    // Restoring must never start audio: a page load is not a gesture.
+    const transport = page.getByTestId("siri-play");
+    await expect(transport).toHaveAttribute("data-playing", "false");
+    await expect(transport).toHaveAttribute("data-track-key", "sp-track-1");
+
+    // Pressed straight after the load, before this tab is guaranteed to own a
+    // Spotify device: the handover still has to happen.
+    const transferRequest = page.waitForRequest(
+      (request) =>
+        request.url().endsWith("/v1/me/player") && request.method() === "PUT",
+    );
+    await transport.click();
+    await transferRequest;
+
+    // Resuming hands playback to this tab; Spotify keeps the position.
+    expect(transfers[0]?.device_ids).toEqual(["test-device"]);
+    expect(transfers[0]?.play).toBe(true);
   });
 
   test("disables shuffle for a single-track context", async ({ page }) => {
@@ -3038,6 +3296,70 @@ test.describe("Spotify in-app playback", () => {
     await expect(
       floating.getByRole("button", { name: "Pop out always on top" }),
     ).toHaveCount(0);
+  });
+
+  test("drags the floating card by its cover without opening the full player", async ({
+    page,
+  }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+
+    await page.goto("/search");
+    await page.getByRole("textbox", { name: /Search songs/ }).fill("test");
+    const playRequest = page.waitForRequest(
+      (request) =>
+        request.url().includes("/me/player/play") && request.method() === "PUT",
+    );
+    await page
+      .getByRole("button", {
+        name: "Play Test Track by Test Artist in Hermes",
+      })
+      .click();
+    await playRequest;
+
+    await page
+      .getByRole("button", { name: "Open full player" })
+      .first()
+      .click();
+    await page
+      .getByRole("button", { name: "Minimize player to a floating window" })
+      .click();
+
+    const floating = page.getByTestId("spotify-floating-player");
+    await expect(floating).toBeVisible();
+
+    const cover = floating
+      .getByRole("button", { name: "Open full player" })
+      .first();
+    const before = await floating.boundingBox();
+    const grip = await cover.boundingBox();
+    expect(before && grip).toBeTruthy();
+
+    // Press on the cover and drag: the card must move and the cover's own
+    // click must not fire.
+    await page.mouse.move(grip!.x + grip!.width / 2, grip!.y + grip!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(
+      grip!.x + grip!.width / 2 - 140,
+      grip!.y + grip!.height / 2 - 90,
+      { steps: 12 },
+    );
+    await page.mouse.up();
+
+    await expect(page.getByTestId("spotify-full-player")).toHaveCount(0);
+    const after = await floating.boundingBox();
+    expect(Math.round(after!.x)).not.toBe(Math.round(before!.x));
+    expect(Math.round(after!.y)).not.toBe(Math.round(before!.y));
+
+    // A drag deliberately suppresses the click it ends on, for 180ms.
+    await page.waitForTimeout(250);
+
+    // A press with no movement is still a click, so the cover opens the full
+    // player. Pointer capture during a drag used to swallow this.
+    await floating
+      .getByRole("button", { name: "Open full player" })
+      .first()
+      .click();
+    await expect(page.getByTestId("spotify-full-player")).toBeVisible();
   });
 
   test("expands to full screen and minimizes to a floating card without stopping playback", async ({

@@ -47,6 +47,11 @@ interface RemotePlayerOptions {
   getToken: (force?: boolean) => Promise<string>;
   onDevice?: (device: RemotePlaybackDevice | null) => void;
   fetcher?: typeof fetch;
+  /**
+   * Control this device instead of auto-picking one. The device picker passes
+   * the device the listener chose; without it the player picks as before.
+   */
+  deviceId?: string | null;
 }
 
 export function pickRemoteDevice(
@@ -87,8 +92,9 @@ export function createRemotePlayer({
   getToken,
   onDevice,
   fetcher = fetch,
+  deviceId: pinnedDeviceId = null,
 }: RemotePlayerOptions): SpotifySdkPlayer {
-  let deviceId: string | null = null;
+  let deviceId: string | null = pinnedDeviceId;
   let lastPaused = true;
   let queueTracks: SpotifySdkTrack[] = [];
   let queueTrackId: string | null = null;
@@ -122,9 +128,15 @@ export function createRemotePlayer({
 
   const selectDevice = async (force = false) => {
     if (deviceId && !force) return deviceId;
-    const device = pickRemoteDevice(await readDevices());
+    const devices = await readDevices();
+    // A chosen device is re-checked against the list rather than auto-replaced;
+    // only when it is really gone does the player fall back to picking one.
+    const device =
+      (pinnedDeviceId
+        ? devices.find((entry) => entry.id === pinnedDeviceId)
+        : null) ?? pickRemoteDevice(devices);
     deviceId = device?.id ?? null;
-    onDevice?.(device);
+    onDevice?.(device ?? null);
     return deviceId;
   };
 

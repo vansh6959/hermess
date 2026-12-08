@@ -679,6 +679,26 @@ Repeat is the same shape as shuffle: Spotify's device setting, mirrored rather t
 - The store is cleared on disconnect, so Liked Songs membership never carries into the next account.
 - The legacy `src/components/player/LikeButton.tsx` still writes to the legacy local library store and remains unused by the active Spotify surfaces.
 
+### 8.9.3 Device picker and Spotify Connect transfer
+
+- `src/lib/spotify/devices.ts` holds the pure parts: `mapSpotifyDevices` (drops devices with no id, since a transfer cannot target them, and marks this tab's SDK device), `sortSpotifyDevices` (this browser, then whatever is playing, then by name), `activeDeviceId` and `describeDeviceType`.
+- Provider state: `devices`, `devicesStatus`, `activeDeviceId`, `transferringDeviceId`; actions `refreshDevices` and `transferPlayback`. The device list is read from `GET /me/player/devices` with the user token, like the shuffle and repeat calls.
+- `transferPlayback(id)` sends `PUT /me/player` with `{ device_ids: [id], play }`. **It is a transfer, not a play:** Spotify keeps the queue, context and position, so Hermes never rebuilds a queue to move rooms.
+- After a transfer to another device, `playerRef` becomes a `createRemotePlayer` pinned to it (`deviceId` option) and `remote` turns on, so transport, polling and state all follow the chosen device. The SDK player is kept in `sdkPlayerRef`, so coming back to this tab needs no re-initialisation. Transferring back to this tab restores `sdkPlayerRef` and the mode `shouldUseRemotePlayback()` asks for.
+- A pinned remote player re-checks its device against the list rather than being auto-replaced; only when the device is really gone does it fall back to `pickRemoteDevice`.
+- `not_ready` only tears down when the SDK player is the one being controlled, so a device driven over Connect is unaffected by this tab's own device dropping.
+- `SpotifyDevicePicker` (full-player header) lists the devices, marks the active one with `aria-checked`, disables restricted devices (Spotify accepts no Web API control for them), and has loading, error-with-retry and empty states. It closes on Escape, outside pointerdown or a selection.
+
+### 8.9.4 Restoring playback after a reload
+
+Playback state is not persisted (§14), but the account's state lives on Spotify, so a reload no longer loses the song.
+
+- Once per connected premium session, `restoreFromSpotify` reads `/me/player` (plus the queue) through a throwaway remote player and feeds the result to `handleState`, which fills current track, position, duration and queue exactly as a live SDK event would.
+- **It never starts audio.** A page load is not a user gesture, and browsers block autoplay. The restored player renders paused.
+- If audio is genuinely live on another device, Hermes controls that device (as in §8.9.3). Otherwise `resumeIntentRef` is set and the first play hands playback to this tab with a transfer, so Spotify resumes at the stored position with its own queue intact.
+- Pressing play before this tab owns a device is remembered in `resumeWhenReadyRef`; the SDK `ready` listener completes the handover through `transferPlaybackRef`. Without this the press was silently dropped.
+- An explicit play, close or disconnect clears the resume intent.
+
 ### 8.10 Instant start feedback
 
 - `dispatchPlayback` validates the session, then applies `beginPlayback` immediately: the requested cover/title, player bar, queue and playing state appear before the SDK device is ready.
@@ -1138,7 +1158,7 @@ No fake demo user, demo engine or simulated stats.
 
 All persisted Zustand stores use `skipHydration` and rehydrate in `AppRuntime`; server and first client render agree. `safeLocalStorage` makes access SSR-safe.
 
-Playback queue/current/position are **not persisted** across page reloads. They live in `SpotifyPlaybackProvider` state; Spotify itself remains the audio owner.
+Playback queue/current/position are **not persisted locally**. They live in `SpotifyPlaybackProvider` state; Spotify itself remains the audio owner, and after a reload the provider restores them from the account's own playback state instead of from storage (§8.9.4).
 
 ---
 
@@ -1453,6 +1473,7 @@ Hover tooltips are intentionally not rendered as of 2026-10-29: `LiquidTooltip` 
 | `saved-tracks.test.ts` | Liked Songs membership mapping, 50-id ceiling, body-not-query ids, scope/rate-limit/network mapping |
 | `saved-tracks-route.test.ts` | saved-tracks route validation, `needs_connect`/`needs_scope`, Retry-After |
 | `saved-tracks-store.test.ts` | batched membership lookups, no re-ask for known ids, optimistic flip and rollback, PUT/DELETE bodies, clear on disconnect |
+| `devices.test.ts` | device mapping, dropping id-less devices, restricted flag, this-tab marking, sort order, active lookup, type names |
 | `spotify-auth-route.test.ts` | loopback hops, state errors, callback cookies, concurrent attempts |
 | `spotify-oauth.test.ts` | scopes, return sanitizers, redirect resolution, token/profile retries |
 | `spotify-route.test.ts` | search validation/errors/cache headers/rate limits |
@@ -1606,7 +1627,7 @@ These are product requirements, not incidental implementation details:
 
 - Spotify DRM blocks raw audio analysis → the transport wave and Library Audio Pulse row mark are volume/mute-driven, not FFT.
 - Spotify identity session is cookie-based; clearing browser cookies disconnects.
-- Playback queue/current/position do not survive full page reload.
+- Playback queue/current/position are restored after a reload from the account's Spotify playback state, not from local storage, so a reload with nothing playing on the account starts idle. Audio is never resumed automatically.
 - Spotify Web API offers no queue reorder or remove endpoints.
 - Manually queued songs are newest-first (Spotify behavior), not FIFO.
 - Home has no inline queue block; the floating Q drawer and the full-player queue panel are complete.
@@ -1680,8 +1701,8 @@ npm run start
 
 ## 22. Current Verification Snapshot
 
-- **Unit:** 326 Vitest tests passing, including the album/artist collection cache (prefetch-then-play fetches once, warm repeats, one shared in-flight request, a private array per caller, no caching of an empty collection or a failed request), the repeat cycle, `repeat_state` validation, and the Liked Songs library/route/store suites added with native repeat and Liked Songs editing.
-- **E2E:** 123 Playwright tests pass in Chrome using mocks for the Spotify SDK/Web API, including the three device-readiness tests added on 2026-11-20 (a selection after `not_ready` reconnects and sends its play request — the same test times out with no request when the recovery is removed; the SDK element is unlocked on the selection gesture; a hovered album card warms its tracks so the click issues no second album request), the repeat cycle sending `state=context|track|off` to the device without replaying playback, Liked Songs add/remove from the full player with PUT/DELETE bodies, the optimistic flip rolling back on a rejected save, the heart being absent without `user-library-modify`, and a palette row liking a song with one batched membership request for the whole list; typecheck, lint and the production build are clean. The Siri transport test covers the full-player morph, play/pause, volume, track changes and reduced motion; a separate transport test covers the hover circle, click circle persistence, inward Previous/Next spacing, the 1 s submerge after a click and wake; a floating-player test proves it stays visible across Library/Stats/Settings/Home and Home cards and returns after Escape-closing the full player; a browser floating test proves the in-page card appears without any pop-out control; the Electron desktop float is verified separately; the Home test covers the panel wave plus dock/panel hover morphs; the Home docking test proves the dock never renders on Home while non-Home routes keep it; the opened-playlist test asserts all 30 song rows render a Spotify cover; the Stats test covers artist-portrait retry after a transient image failure and 24-hour client caching.
+- **Unit:** 337 Vitest tests passing, including the Spotify Connect device model (mapping, dropping id-less devices, sort order) and a remote player pinned to a chosen device, the album/artist collection cache (prefetch-then-play fetches once, warm repeats, one shared in-flight request, a private array per caller, no caching of an empty collection or a failed request), the repeat cycle, `repeat_state` validation, and the Liked Songs library/route/store suites added with native repeat and Liked Songs editing.
+- **E2E:** 126 Playwright tests pass in Chrome using mocks for the Spotify SDK/Web API, including the device picker transferring playback with `device_ids` and no replay, a reload restoring the account's playback paused and the first play transferring it onto this tab, a floating-card cover drag that moves the card without firing its click and still opens the full player on a plain click, the three device-readiness tests added on 2026-11-20 (a selection after `not_ready` reconnects and sends its play request — the same test times out with no request when the recovery is removed; the SDK element is unlocked on the selection gesture; a hovered album card warms its tracks so the click issues no second album request), the repeat cycle sending `state=context|track|off` to the device without replaying playback, Liked Songs add/remove from the full player with PUT/DELETE bodies, the optimistic flip rolling back on a rejected save, the heart being absent without `user-library-modify`, and a palette row liking a song with one batched membership request for the whole list; typecheck, lint and the production build are clean. The Siri transport test covers the full-player morph, play/pause, volume, track changes and reduced motion; a separate transport test covers the hover circle, click circle persistence, inward Previous/Next spacing, the 1 s submerge after a click and wake; a floating-player test proves it stays visible across Library/Stats/Settings/Home and Home cards and returns after Escape-closing the full player; a browser floating test proves the in-page card appears without any pop-out control; the Electron desktop float is verified separately; the Home test covers the panel wave plus dock/panel hover morphs; the Home docking test proves the dock never renders on Home while non-Home routes keep it; the opened-playlist test asserts all 30 song rows render a Spotify cover; the Stats test covers artist-portrait retry after a transient image failure and 24-hour client caching.
 - **Release audit (2026-10-28):** every primary route, taskbar control, Home card, dialog, keyboard path and phone layout was exercised. The console sweep is clean; live `/search?q=weeknd` returned six real tracks, six albums and six artists with no console errors. Remaining non-blocking polish is limited to small secondary-text contrast/hit areas, non-inert Home-card backgrounds, and the intentionally continuous cover strip under OS reduce-motion.
 - **Instant phases (2026-10-28):** first-play feedback while the SDK connects 1486 ms → 65–76 ms; full-player lyrics 946 ms/7 skeletons → ~60 ms/0; Home Stats 659 ms/13 → ~166 ms/0; Settings 499 ms/13 → ~188 ms/0; repeated album sheet 972 ms → ~55 ms; second search query 953 ms/27 skeletons → ~443 ms/0 with cached repeats instant.
 - **Typecheck:** clean.

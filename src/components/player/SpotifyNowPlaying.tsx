@@ -30,6 +30,7 @@ import { SpotifyVolumeControl } from "./SpotifyVolumeControl";
 import { SiriPlayButton } from "./SiriPlayButton";
 import { SpotifyRepeatToggle } from "./SpotifyRepeatToggle";
 import { SpotifySaveButton } from "./SpotifySaveButton";
+import { SpotifyDevicePicker } from "./SpotifyDevicePicker";
 import { extractArtworkPalette, paletteStyle, useArtworkPalette } from "@/lib/palette";
 import { blurredArtworkUrl } from "@/lib/spotify/artwork-backdrop";
 import { spotifyFallbackPalette } from "@/lib/spotify/artwork";
@@ -361,6 +362,11 @@ export function SpotifyNowPlaying() {
 
           <SpotifySaveButton
             trackId={current?.id}
+            tooltipSide="bottom"
+            className="h-9 w-9 bg-white/[0.04]"
+          />
+
+          <SpotifyDevicePicker
             tooltipSide="bottom"
             className="h-9 w-9 bg-white/[0.04]"
           />

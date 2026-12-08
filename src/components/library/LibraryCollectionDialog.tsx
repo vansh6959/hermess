@@ -112,7 +112,7 @@ function TrackRow({
         <button
           type="button"
           onClick={onPlay}
-          aria-label={`Play ${track.name}`}
+          aria-label={playing ? `Pause ${track.name}` : `Play ${track.name}`}
           className={rowClass}
         >
           {content}
@@ -241,6 +241,10 @@ export function LibraryCollectionDialog({
   const playTrack = (track: ImportedTrack) => {
     if (!isPlayable(track)) {
       if (track.url) window.open(track.url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    if (playbackActive && nowPlaying.trackId === track.id) {
+      void spotify.togglePlay();
       return;
     }
     spotify.requestPlay({

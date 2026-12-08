@@ -117,24 +117,30 @@ export function SpotifyFloatingPlayer() {
       lastX: floatingPosition?.x ?? rect.left,
       lastY: floatingPosition?.y ?? rect.top,
     };
-    // Capture so the element keeps receiving events even when the cursor leaves it
-    event.currentTarget.setPointerCapture(event.pointerId);
+    // Capture is deliberately NOT taken here. While an element has pointer
+    // capture the click is dispatched to that element instead of the button
+    // under the pointer, which silently killed the cover and title buttons
+    // inside this drag region. Capture is taken once a drag really starts.
   };
 
   const onDragPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag || !cardRef.current) return;
-    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
 
     if (!drag.moved) {
       const dist = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
       if (dist < 4) return;
       drag.moved = true;
       suppressClickRef.current = true;
+      // Now that this is a drag and not a click, keep events coming even when
+      // the cursor leaves the handle.
+      event.currentTarget.setPointerCapture(event.pointerId);
       // Apply drag styles directly — no re-render needed
       cardRef.current.style.cursor = "grabbing";
       cardRef.current.style.userSelect = "none";
       cardRef.current.style.transition = "none";
+    } else if (!event.currentTarget.hasPointerCapture(event.pointerId)) {
+      return;
     }
 
     const w = cardRef.current.offsetWidth;
@@ -151,7 +157,9 @@ export function SpotifyFloatingPlayer() {
   const onDragPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag) return;
-    event.currentTarget.releasePointerCapture(event.pointerId);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
     dragRef.current = null;
     if (cardRef.current) {
       cardRef.current.style.cursor = "";
