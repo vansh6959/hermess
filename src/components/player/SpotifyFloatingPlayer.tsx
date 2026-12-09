@@ -47,10 +47,10 @@ export function SpotifyFloatingPlayer() {
 
   const cardRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{
-    dx: number;
-    dy: number;
     startX: number;
     startY: number;
+    baseX: number;
+    baseY: number;
     moved: boolean;
     lastX: number;
     lastY: number;
@@ -107,15 +107,22 @@ export function SpotifyFloatingPlayer() {
 
   const onDragPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!isDesktop || !cardRef.current || event.button !== 0) return;
+    // Base the drag on the committed CSS position, NOT on getBoundingClientRect:
+    // the card carries a scale-in animation, and a transform makes the measured
+    // rect disagree with the layout left/top, which snapped the card diagonally
+    // on the first move. floatingPosition is the real left/top; the rect is only
+    // a fallback for the frame before it is set.
     const rect = cardRef.current.getBoundingClientRect();
+    const baseX = floatingPosition?.x ?? rect.left;
+    const baseY = floatingPosition?.y ?? rect.top;
     dragRef.current = {
-      dx: event.clientX - rect.left,
-      dy: event.clientY - rect.top,
       startX: event.clientX,
       startY: event.clientY,
+      baseX,
+      baseY,
       moved: false,
-      lastX: floatingPosition?.x ?? rect.left,
-      lastY: floatingPosition?.y ?? rect.top,
+      lastX: baseX,
+      lastY: baseY,
     };
     // Capture is deliberately NOT taken here. While an element has pointer
     // capture the click is dispatched to that element instead of the button
@@ -127,31 +134,36 @@ export function SpotifyFloatingPlayer() {
     const drag = dragRef.current;
     if (!drag || !cardRef.current) return;
 
+    const totalDx = event.clientX - drag.startX;
+    const totalDy = event.clientY - drag.startY;
+
     if (!drag.moved) {
-      const dist = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
-      if (dist < 4) return;
+      if (Math.hypot(totalDx, totalDy) < 4) return;
       drag.moved = true;
       suppressClickRef.current = true;
       // Now that this is a drag and not a click, keep events coming even when
       // the cursor leaves the handle.
       event.currentTarget.setPointerCapture(event.pointerId);
-      // Apply drag styles directly — no re-render needed
       cardRef.current.style.cursor = "grabbing";
       cardRef.current.style.userSelect = "none";
       cardRef.current.style.transition = "none";
+      // Promote to its own compositor layer so moving the card (with its heavy
+      // drop shadow and blurred backing) never leaves a paint trail.
+      cardRef.current.style.willChange = "transform";
     } else if (!event.currentTarget.hasPointerCapture(event.pointerId)) {
       return;
     }
 
     const w = cardRef.current.offsetWidth;
     const h = cardRef.current.offsetHeight;
-    const x = clamp(event.clientX - drag.dx, 8, window.innerWidth - w - 8);
-    const y = clamp(event.clientY - drag.dy, 8, window.innerHeight - h - 8);
+    const x = clamp(drag.baseX + totalDx, 8, window.innerWidth - w - 8);
+    const y = clamp(drag.baseY + totalDy, 8, window.innerHeight - h - 8);
     drag.lastX = x;
     drag.lastY = y;
-    // Direct DOM update — zero React re-renders during drag
-    cardRef.current.style.left = `${x}px`;
-    cardRef.current.style.top = `${y}px`;
+    // Move with a composited transform relative to the committed base, instead
+    // of repainting left/top every frame. The compositor handles this cleanly,
+    // so the shadow no longer ghosts behind the card.
+    cardRef.current.style.transform = `translate3d(${x - drag.baseX}px, ${y - drag.baseY}px, 0)`;
   };
 
   const onDragPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -161,14 +173,26 @@ export function SpotifyFloatingPlayer() {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     dragRef.current = null;
-    if (cardRef.current) {
-      cardRef.current.style.cursor = "";
-      cardRef.current.style.userSelect = "";
+    const card = cardRef.current;
+    if (card) {
+      card.style.cursor = "";
+      card.style.userSelect = "";
+      card.style.transition = "";
+      if (drag.moved) {
+        // Write the final left/top and drop the transform in the same frame, so
+        // the card never flashes back to its start position before React
+        // re-renders with the committed floatingPosition.
+        card.style.left = `${drag.lastX}px`;
+        card.style.top = `${drag.lastY}px`;
+      }
+      card.style.transform = "";
+      card.style.willChange = "";
     }
     if (drag.moved) {
-      // Single React state sync at the end of the drag
       setFloatingPosition({ x: drag.lastX, y: drag.lastY });
-      window.setTimeout(() => { suppressClickRef.current = false; }, 180);
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 180);
     }
   };
 
@@ -178,7 +202,7 @@ export function SpotifyFloatingPlayer() {
       suppressHydrationWarning
       style={{ ...positionStyle, ...paletteStyle(palette) }}
       className={cn(
-        "liquid-raised rim grain fixed z-[60] overflow-hidden rounded-[22px] p-3 shadow-[0_36px_90px_-30px_rgba(0,0,0,0.95)] animate-scale-in",
+        "liquid-raised rim grain fixed z-[60] overflow-hidden rounded-[22px] p-3 shadow-[0_36px_90px_-30px_rgba(0,0,0,0.95)] animate-fade-in",
         isDesktop
           ? "cursor-default"
           : "inset-x-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom))] w-auto",

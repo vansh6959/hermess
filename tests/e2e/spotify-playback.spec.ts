@@ -3347,8 +3347,18 @@ test.describe("Spotify in-app playback", () => {
 
     await expect(page.getByTestId("spotify-full-player")).toHaveCount(0);
     const after = await floating.boundingBox();
-    expect(Math.round(after!.x)).not.toBe(Math.round(before!.x));
-    expect(Math.round(after!.y)).not.toBe(Math.round(before!.y));
+
+    // The card must follow the pointer exactly: moved by (-140, -90), not
+    // snapped diagonally by a transform-vs-layout mismatch. Allow a couple of
+    // pixels for sub-pixel rounding.
+    expect(after!.x - before!.x).toBeGreaterThan(-144);
+    expect(after!.x - before!.x).toBeLessThan(-136);
+    expect(after!.y - before!.y).toBeGreaterThan(-94);
+    expect(after!.y - before!.y).toBeLessThan(-86);
+
+    // No transform may linger after the drop, or the next drag reads a poisoned
+    // base and the card jumps.
+    await expect(floating).toHaveCSS("transform", "none");
 
     // A drag deliberately suppresses the click it ends on, for 180ms.
     await page.waitForTimeout(250);
