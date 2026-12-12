@@ -94,7 +94,7 @@ function FloatFrame({
   const drag = useCardDrag();
   return (
     <div
-      className="liquid-raised grain relative flex w-[372px] cursor-grab select-none flex-col items-center gap-3 rounded-[22px] p-5 text-center shadow-[0_36px_90px_-30px_rgba(0,0,0,0.95)] active:cursor-grabbing"
+      className="desktop-floating-card liquid-raised grain relative flex w-[372px] cursor-grab select-none flex-col items-center gap-3 rounded-[22px] p-5 text-center shadow-[0_36px_90px_-30px_rgba(0,0,0,0.95)] active:cursor-grabbing"
       style={{ backgroundColor: "#070a0b" }}
       data-testid={testId}
       {...drag}
@@ -123,12 +123,12 @@ function useCardDrag() {
     event.preventDefault();
     draggingRef.current = true;
     event.currentTarget.setPointerCapture(event.pointerId);
-    window.hermesDesktop.dragFloatingStart(event.screenX, event.screenY);
+    window.hermesDesktop.dragFloatingStart(event.clientX, event.clientY);
   };
 
-  const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+  const onPointerMove = () => {
     if (!draggingRef.current) return;
-    window.hermesDesktop?.dragFloatingMove?.(event.screenX, event.screenY);
+    window.hermesDesktop?.dragFloatingMove?.();
   };
 
   const endDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -147,6 +147,7 @@ function useCardDrag() {
     onPointerMove,
     onPointerUp: endDrag,
     onPointerCancel: endDrag,
+    onLostPointerCapture: endDrag,
   };
 }
 
@@ -308,7 +309,7 @@ export function DesktopFloatingPlayer() {
 
   return (
     <div
-      className="liquid-raised grain relative w-[372px] cursor-grab select-none overflow-hidden rounded-[22px] p-3 shadow-[0_36px_90px_-30px_rgba(0,0,0,0.95)] animate-scale-in active:cursor-grabbing"
+      className="desktop-floating-card liquid-raised grain relative w-[372px] cursor-grab select-none overflow-hidden rounded-[22px] p-3 shadow-[0_36px_90px_-30px_rgba(0,0,0,0.95)] active:cursor-grabbing"
       style={{
         ...paletteStyle(palette),
         backgroundColor: "#070a0b",

@@ -315,7 +315,9 @@ function openFloating() {
     y,
     frame: false,
     // Only the opaque card should be visible: a transparent window removes the
-    // Windows DWM border/bezeling entirely. The card itself fills the window.
+    // Windows DWM border/bezeling entirely, and the card's own 22px radius
+    // gives the rounded corners. An opaque window instead paints every pixel
+    // the card does not cover, which is the "big background box" bug.
     transparent: true,
     resizable: false,
     maximizable: false,
@@ -347,6 +349,7 @@ function openFloating() {
     floatingWindow.focus();
   });
   floatingWindow.on("closed", () => {
+    floatingDrag = null;
     floatingWindow = null;
   });
 }
@@ -386,47 +389,69 @@ ipcMain.handle("floating:focus-main", () => {
 
 ipcMain.handle("floating:resize", (_event, height) => {
   if (!floatingWindow) return;
+  // A resize re-anchors the window to its bottom-right corner. Doing that
+  // mid-drag fights the drag and makes the card jump, so height changes wait
+  // until the pointer is released.
+  if (floatingDrag) return;
   const nextHeight = Math.max(90, Math.min(420, Math.round(Number(height) || 0)));
   if (!Number.isFinite(nextHeight)) return;
   const bounds = floatingWindow.getBounds();
+  // Sub-pixel layout jitter must not drive a resize: each one moves the window,
+  // which can feed the next measurement and oscillate.
+  if (Math.abs(bounds.height - nextHeight) < 2) return;
   const right = bounds.x + bounds.width;
   const bottom = bounds.y + bounds.height;
+  const position = fitFloatingPosition(
+    { x: right - FLOATING_SIZE.width, y: bottom - nextHeight },
+    { width: FLOATING_SIZE.width, height: nextHeight },
+    screen.getDisplayMatching(bounds).workArea,
+  );
   floatingWindow.setBounds({
-    x: right - FLOATING_SIZE.width,
-    y: bottom - nextHeight,
+    ...position,
     width: FLOATING_SIZE.width,
     height: nextHeight,
   });
 });
 
-// Renderer-driven dragging: the whole card (outside its controls) starts a
-// drag, so there is no app-region that can swallow button clicks.
-ipcMain.on("floating:drag-start", (_event, point) => {
-  if (!floatingWindow || !point) return;
-  const x = Number(point.x);
-  const y = Number(point.y);
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+function fitFloatingPosition(position, size, workArea) {
+  const maxX = Math.max(workArea.x, workArea.x + workArea.width - size.width);
+  const maxY = Math.max(workArea.y, workArea.y + workArea.height - size.height);
+  return {
+    x: Math.max(workArea.x, Math.min(maxX, position.x)),
+    y: Math.max(workArea.y, Math.min(maxY, position.y)),
+  };
+}
+
+// Save the grab point from pointerdown. The OS cursor may already have moved
+// by the time this IPC message arrives, especially during a fast drag.
+ipcMain.on("floating:drag-start", (event, point) => {
+  if (!floatingWindow || event.sender !== floatingWindow.webContents) return;
+  if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return;
+  const bounds = floatingWindow.getBounds();
+  const content = floatingWindow.getContentBounds();
   floatingDrag = {
-    startX: x,
-    startY: y,
-    bounds: floatingWindow.getBounds(),
+    offsetX: Math.round(content.x - bounds.x + point.x),
+    offsetY: Math.round(content.y - bounds.y + point.y),
   };
 });
 
-ipcMain.on("floating:drag-move", (_event, point) => {
-  if (!floatingWindow || !floatingDrag || !point) return;
-  const x = Number(point.x);
-  const y = Number(point.y);
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-  floatingWindow.setPosition(
-    Math.round(floatingDrag.bounds.x + x - floatingDrag.startX),
-    Math.round(floatingDrag.bounds.y + y - floatingDrag.startY),
-    false,
+ipcMain.on("floating:drag-move", (event) => {
+  if (!floatingWindow || !floatingDrag || event.sender !== floatingWindow.webContents) return;
+  // Use the OS cursor here so moving the window cannot change the drag input.
+  const cursor = screen.getCursorScreenPoint();
+  const bounds = floatingWindow.getBounds();
+  const position = fitFloatingPosition(
+    { x: cursor.x - floatingDrag.offsetX, y: cursor.y - floatingDrag.offsetY },
+    bounds,
+    screen.getDisplayNearestPoint(cursor).workArea,
   );
+  if (position.x !== bounds.x || position.y !== bounds.y) {
+    floatingWindow.setPosition(position.x, position.y, false);
+  }
 });
 
-ipcMain.on("floating:drag-end", () => {
-  floatingDrag = null;
+ipcMain.on("floating:drag-end", (event) => {
+  if (event.sender === floatingWindow?.webContents) floatingDrag = null;
 });
 
 app.on("before-quit", () => {

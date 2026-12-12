@@ -250,11 +250,18 @@ async function stubDesktopBridge(
   page: import("@playwright/test").Page,
 ): Promise<void> {
   await page.addInitScript(() => {
+    const heights: number[] = [];
+    (window as unknown as { __hermesResizes: number[] }).__hermesResizes =
+      heights;
     window.hermesDesktop = {
       isDesktop: true,
       openFloating: () => undefined,
       closeFloating: () => window.close(),
       focusMain: () => undefined,
+      // The main process sizes the frameless window to exactly this height.
+      resizeFloating: (height: number) => {
+        heights.push(height);
+      },
     };
   });
 }
@@ -3163,6 +3170,60 @@ test.describe("Spotify in-app playback", () => {
     await expect(
       card.getByText("Another Song", { exact: true }).first(),
     ).toBeVisible({ timeout: 10_000 });
+
+    await float.close();
+  });
+
+  test("sizes the float window to exactly the card, leaving no background gap", async ({
+    page,
+    context,
+  }) => {
+    await mockSpotify(page, { connected: true, premium: true });
+    await page.goto("/search");
+    await page.getByRole("textbox", { name: /Search songs/ }).fill("test");
+    await page
+      .getByRole("button", {
+        name: "Play Test Track by Test Artist in Hermes",
+      })
+      .click();
+    await expect(page.getByTestId("spotify-player-bar")).toBeVisible();
+
+    const float = await context.newPage();
+    await stubDesktopBridge(float);
+    await float.goto("/desktop-floating");
+    const card = float.getByTestId("desktop-floating-player");
+    await expect(card).toBeVisible({ timeout: 10_000 });
+    await expect(card).toHaveAttribute("data-connected", "true");
+
+    const box = await card.boundingBox();
+    expect(box).toBeTruthy();
+
+    // The window is frameless and content-sized, so the height handed to the
+    // main process must be the card's own height. Any slack here becomes
+    // visible window background around the card.
+    await expect
+      .poll(async () =>
+        float.evaluate(
+          () =>
+            (window as unknown as { __hermesResizes: number[] })
+              .__hermesResizes.at(-1) ?? null,
+        ),
+      )
+      .not.toBeNull();
+
+    const reported = await float.evaluate(
+      () =>
+        (window as unknown as { __hermesResizes: number[] }).__hermesResizes.at(
+          -1,
+        ) as number,
+    );
+    expect(Math.abs(reported - box!.height)).toBeLessThanOrEqual(1);
+
+    // The card must also fill the window's width, which is fixed at 372.
+    expect(Math.round(box!.width)).toBe(372);
+
+    // Nothing may clip the card's drop shadow, or the window shows a hard edge.
+    await expect(card).not.toHaveCSS("contain", "paint");
 
     await float.close();
   });

@@ -42,7 +42,7 @@ declare global {
       focusMain?: () => Promise<void> | void;
       resizeFloating?: (height: number) => Promise<void> | void;
       dragFloatingStart?: (x: number, y: number) => void;
-      dragFloatingMove?: (x: number, y: number) => void;
+      dragFloatingMove?: () => void;
       dragFloatingEnd?: () => void;
     };
   }

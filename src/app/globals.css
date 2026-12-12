@@ -2693,6 +2693,16 @@ html[data-desktop-float] body {
   padding: 0;
   background: transparent;
 }
+/* The window is transparent and content-sized, so the card paints its own
+   rounded edge and shadow. `contain: paint` must not be used here: it clips
+   the drop shadow to the card's box. A backdrop filter has nothing to sample
+   through a transparent window, so it is disabled rather than left to cost a
+   pass for nothing. */
+.desktop-floating-root .desktop-floating-card {
+  isolation: isolate;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
 .desktop-floating-root button,
 .desktop-floating-root a,
 .desktop-floating-root [role="slider"] {
