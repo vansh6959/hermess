@@ -41,6 +41,9 @@ const APP_URL =
 let mainWindow = null;
 let floatingWindow = null;
 let floatingDrag = null;
+let floatingDragTimer = null;
+// ~120Hz: comfortably ahead of a 60Hz display without busy-looping.
+const FLOATING_DRAG_MS = 8;
 let serverProcess = null;
 let quitting = false;
 
@@ -349,7 +352,7 @@ function openFloating() {
     floatingWindow.focus();
   });
   floatingWindow.on("closed", () => {
-    floatingDrag = null;
+    stopFloatingDrag();
     floatingWindow = null;
   });
 }
@@ -413,6 +416,35 @@ ipcMain.handle("floating:resize", (_event, height) => {
   });
 });
 
+function stopFloatingDrag() {
+  if (floatingDragTimer) {
+    clearInterval(floatingDragTimer);
+    floatingDragTimer = null;
+  }
+  floatingDrag = null;
+}
+
+function followCursorWithFloating() {
+  if (!floatingWindow || floatingWindow.isDestroyed() || !floatingDrag) {
+    stopFloatingDrag();
+    return;
+  }
+  const cursor = screen.getCursorScreenPoint();
+  const position = fitFloatingPosition(
+    { x: cursor.x - floatingDrag.offsetX, y: cursor.y - floatingDrag.offsetY },
+    { width: floatingDrag.width, height: floatingDrag.height },
+    screen.getDisplayNearestPoint(cursor).workArea,
+  );
+  // Compare against what this loop last set rather than asking the window,
+  // so a tick costs one cursor read and at most one move.
+  if (position.x === floatingDrag.lastX && position.y === floatingDrag.lastY) {
+    return;
+  }
+  floatingDrag.lastX = position.x;
+  floatingDrag.lastY = position.y;
+  floatingWindow.setPosition(position.x, position.y, false);
+}
+
 function fitFloatingPosition(position, size, workArea) {
   const maxX = Math.max(workArea.x, workArea.x + workArea.width - size.width);
   const maxY = Math.max(workArea.y, workArea.y + workArea.height - size.height);
@@ -432,26 +464,22 @@ ipcMain.on("floating:drag-start", (event, point) => {
   floatingDrag = {
     offsetX: Math.round(content.x - bounds.x + point.x),
     offsetY: Math.round(content.y - bounds.y + point.y),
+    // Cached so the move loop does no per-frame window or display queries.
+    width: bounds.width,
+    height: bounds.height,
+    lastX: bounds.x,
+    lastY: bounds.y,
   };
-});
-
-ipcMain.on("floating:drag-move", (event) => {
-  if (!floatingWindow || !floatingDrag || event.sender !== floatingWindow.webContents) return;
-  // Use the OS cursor here so moving the window cannot change the drag input.
-  const cursor = screen.getCursorScreenPoint();
-  const bounds = floatingWindow.getBounds();
-  const position = fitFloatingPosition(
-    { x: cursor.x - floatingDrag.offsetX, y: cursor.y - floatingDrag.offsetY },
-    bounds,
-    screen.getDisplayNearestPoint(cursor).workArea,
-  );
-  if (position.x !== bounds.x || position.y !== bounds.y) {
-    floatingWindow.setPosition(position.x, position.y, false);
-  }
+  // The window follows the OS cursor on its own clock. Driving it from the
+  // renderer's pointermove meant one IPC round trip per event, at the
+  // renderer's frame rate, while each window move shifted the pointer under
+  // the card and produced more events - which is what made the drag stutter.
+  if (floatingDragTimer) clearInterval(floatingDragTimer);
+  floatingDragTimer = setInterval(followCursorWithFloating, FLOATING_DRAG_MS);
 });
 
 ipcMain.on("floating:drag-end", (event) => {
-  if (event.sender === floatingWindow?.webContents) floatingDrag = null;
+  if (event.sender === floatingWindow?.webContents) stopFloatingDrag();
 });
 
 app.on("before-quit", () => {

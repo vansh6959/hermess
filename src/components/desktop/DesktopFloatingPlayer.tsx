@@ -126,10 +126,9 @@ function useCardDrag() {
     window.hermesDesktop.dragFloatingStart(event.clientX, event.clientY);
   };
 
-  const onPointerMove = () => {
-    if (!draggingRef.current) return;
-    window.hermesDesktop?.dragFloatingMove?.();
-  };
+  // No pointermove handler: the main process follows the OS cursor on its own
+  // clock while a drag is in flight. Sending an IPC message per pointer event
+  // made the window lag the cursor and stutter.
 
   const endDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!draggingRef.current) return;
@@ -144,7 +143,6 @@ function useCardDrag() {
 
   return {
     onPointerDown,
-    onPointerMove,
     onPointerUp: endDrag,
     onPointerCancel: endDrag,
     onLostPointerCapture: endDrag,
