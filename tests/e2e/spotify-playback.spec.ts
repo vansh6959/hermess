@@ -1,12 +1,5 @@
 import { expect, test } from "@playwright/test";
 
-/**
- * A few tests assert real GPU compositing or frame-time budgets. CI runners are
- * shared machines with software rendering, so those numbers are a property of
- * the hardware there, not of this code. They are skipped on CI and still run in
- * full locally, where the measurement means something.
- */
-const NEEDS_REAL_GPU = Boolean(process.env.CI);
 
 const FIXTURE = {
   provider: "spotify",
@@ -3697,8 +3690,6 @@ test.describe("Spotify in-app playback", () => {
   });
 
   test("auto-follows synced lyrics without snapping", async ({ page }) => {
-    // Measures scroll motion between position samples, which needs real timing.
-    test.skip(NEEDS_REAL_GPU, "needs real frame timing");
     await mockSpotify(page, { connected: true, premium: true });
     await page.route("**/api/lyrics**", (route) =>
       route.fulfill({
@@ -3820,8 +3811,6 @@ test.describe("Spotify in-app playback", () => {
   test("keeps lyric scrolling smooth while the wave animates", async ({
     page,
   }) => {
-    // Asserts p95/max frame times against a WebGL canvas.
-    test.skip(NEEDS_REAL_GPU, "needs real frame timing");
     await mockSpotify(page, { connected: true, premium: true });
     await page.route("**/api/lyrics**", (route) =>
       route.fulfill({
@@ -4351,8 +4340,6 @@ test.describe("instant surface phases", () => {
   test("opens an album instantly after hover and on repeat", async ({
     page,
   }) => {
-    // Asserts an interaction completes inside a latency budget.
-    test.skip(NEEDS_REAL_GPU, "needs an unshared machine for its timing budget");
     await mockSpotify(page, { connected: true, premium: true });
     await page.route("**/api/spotify/discover", (route) =>
       route.fulfill({
@@ -4641,8 +4628,6 @@ test.describe("player atmosphere", () => {
   test("adapts the full-player spatial palette to a different cover", async ({
     page,
   }) => {
-    // Samples colour out of rendered artwork, which software rendering alters.
-    test.skip(NEEDS_REAL_GPU, "needs real GPU compositing");
     await mockSpotify(page, { connected: true, premium: true });
     await page.goto("/search");
     await page
